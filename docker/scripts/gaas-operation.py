@@ -7,6 +7,10 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import signal
+import socket
+import struct
+import time
 import tempfile
 
 DATA = Path(os.environ.get('PZ_DATA_DIR', '/data'))
@@ -59,13 +63,89 @@ def steam_build(directory):
     return match.group(1)
 
 
+def rcon_ready():
+    def packet(identity, kind, body):
+        payload=struct.pack('<ii',identity,kind)+body.encode()+b'\0\0'
+        return struct.pack('<i',len(payload))+payload
+    def receive(sock):
+        def exact(size):
+            data=b''
+            while len(data)<size:
+                part=sock.recv(size-len(data))
+                if not part:raise ConnectionError('RCON closed')
+                data+=part
+            return data
+        size=struct.unpack('<i',exact(4))[0]
+        if not 10<=size<=1048576:raise ValueError('Invalid RCON frame')
+        payload=exact(size)
+        return (*struct.unpack('<ii',payload[:8]),payload[8:-2])
+    with socket.create_connection(('127.0.0.1',27015),timeout=2) as sock:
+        sock.sendall(packet(1,3,os.environ['RCON_PASSWORD']))
+        for _ in range(2):
+            identity,kind,_=receive(sock)
+            if identity==-1:raise ValueError('RCON denied')
+            if identity==1 and kind==2:break
+        else:raise ValueError('RCON not ready')
+        sock.sendall(packet(2,2,'players'))
+        identity,_,body=receive(sock)
+        return identity==2 and bool(body)
+
+
+def create_world(root):
+    # The operation Pod has no game-Service labels. All game output is private.
+    log_path=root/'initialization.log'
+    with os.fdopen(os.open(log_path,os.O_CREAT|os.O_WRONLY,0o600),'wb') as log:
+        env={key:value for key,value in os.environ.items() if not key.startswith(('AWS_','RESTIC_'))}
+        env.update(PZ_DATA_DIR=str(root),SERVER_DIR=str(DATA/'server'),SERVER_NAME=os.environ['GAAS_SERVER_NAME'])
+        command=['/bin/bash',os.environ.get('GAAS_START_SCRIPT','/usr/local/bin/start-server')]
+        process=subprocess.Popen(command,env=env,stdout=log,stderr=subprocess.STDOUT)
+        try:
+            deadline=time.monotonic()+600
+            while time.monotonic()<deadline:
+                if process.poll() is not None:raise RuntimeError('Initialization exited before readiness')
+                try:
+                    if rcon_ready():return
+                except (OSError,ValueError):pass
+                time.sleep(.5)
+            raise RuntimeError('Initialization readiness timeout')
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGTERM)
+                try:process.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    process.kill();process.wait();raise RuntimeError('Initialization did not stop cleanly')
+
+
 def operate(action, identity, world_id):
     if (DATA / '.server-running').exists():
         raise ValueError('Refusing an offline operation while the server is running')
     DATA.mkdir(exist_ok=True)
     Path(os.environ.get('RESTIC_CACHE_DIR', '/tmp/restic-cache')).mkdir(parents=True, exist_ok=True)
     result = {'requestId': identity, 'action': action, 'worldId': world_id}
-    if action == 'RestoreWorld':
+    if action == 'InitializeWorld':
+        destination=DATA/'Zomboid'
+        marker=destination/'.gaas-world.json'
+        expected={'worldId':world_id,'repository':os.environ['RESTIC_REPOSITORY'],'serverName':os.environ['GAAS_SERVER_NAME']}
+        if marker.exists():
+            if json.loads(marker.read_text())!=expected:raise ValueError('Volume belongs to another world')
+            check_world(destination)
+        else:
+            if destination.exists() and any(destination.iterdir()):raise ValueError('Refusing to replace existing world data')
+            # This is an explicit New-world operation, never a Restore fallback.
+            # Restic init cannot overwrite an existing repository. A repeat must
+            # authenticate successfully and prove that no snapshot already exists.
+            try:run(['restic','init'])
+            except RuntimeError:pass
+            if json.loads(run(['restic','snapshots','--json'])):raise ValueError('An existing repository must be restored explicitly')
+            if steam_build(DATA/'server')!=os.environ['GAAS_STEAM_BUILD_ID']:raise ValueError('Initialization requires the pinned installed release')
+            with tempfile.TemporaryDirectory(prefix='.gaas-new-',dir=DATA) as staging:
+                create_world(Path(staging))
+                candidate=Path(staging)/'Zomboid';check_world(candidate)
+                atomic_json(candidate/'.gaas-world.json',expected)
+                if destination.exists():destination.rmdir()
+                candidate.rename(destination)
+        result.update(worldReady=True,initialized=True)
+    elif action == 'RestoreWorld':
         marker = DATA / 'Zomboid/.gaas-world.json'
         expected = {'worldId': world_id, 'repository': os.environ['RESTIC_REPOSITORY'],
                     'serverName': os.environ['GAAS_SERVER_NAME']}
@@ -107,7 +187,7 @@ def operate(action, identity, world_id):
                 atomic_json(marker, result)
                 return result
         with tempfile.TemporaryDirectory(prefix='.gaas-release-', dir=DATA) as staging:
-            run(['restic', 'restore', snapshot, '--target', staging,
+            run(['restic', '--no-lock', 'restore', snapshot, '--target', staging,
                  '--include', '/data/server', '--quiet'], repository=repository)
             candidate = Path(staging) / 'data/server'
             if steam_build(candidate) != expected_build:

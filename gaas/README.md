@@ -210,3 +210,91 @@ for draining. `status.gatewayPhase` distinguishes withdrawal, DNS draining,
 resource release and readiness; game Suspended alone does not mean the DNS
 cache drain has finished. Existing IP favorites can become stale; actual game
 client behavior still requires a client test in addition to public A2S probes.
+
+## Lobby instance protocol (prepared, not yet promoted)
+
+Lobby uses application instances, with a user as owner and an immutable UUID.
+Its account administrator has no separate game-instance console. Desired rooms
+remain Git/Argo-owned; the hosting API has read-only Kubernetes access.
+
+`world.bootstrap: New` explicitly installs pinned binaries before generating a
+new private world. The initialization process has a staging cache directory,
+private game output, RCON readiness, graceful stop and SQLite verification before
+atomic publication. A Restore failure never invokes New. Existing releases and
+restored server names are unchanged. Game ports for Lobby rooms match their
+allocated public ports to avoid advertising a different port behind NAT.
+
+The broker validates UUID, namespace, world ID, repository and Secret names.
+It generates stable game/world keys and rotates two-hour prefix-scoped R2 leases
+before less than ninety minutes remain. The parent remains in the trusted
+controller; neither the normal game Pod nor the initialization child process
+receives parent cloud credentials. The immutable binary artifact is read with a
+read-only lease and `restic --no-lock`; artifact pruning must not run concurrently
+with deployments of that immutable release.
+
+Before starting a new instance, `lobby-key-backup` archives its world/game keys,
+restores the archive and compares exact bytes. Its repository is
+`lobby.keyRepositoryBase/<instance UUID>`. Its password is the hex HMAC-SHA256
+of `lobby-key-recovery:<UUID>` keyed by the existing parent `RESTIC_PASSWORD`.
+Recovery therefore requires that existing Bitwarden recovery input and the UUID,
+not a lost cluster Secret. Preserve the required master-password version until
+all archives are rewrapped and verified after rotation. Storage-token rotation
+is separate from rotating this repository/recovery password.
+
+For recovery, keep the instance stopped, recover the parent through the owning
+infrastructure runbook, derive the instance recovery password in protected
+memory, mint a read-only lease for exactly its key-archive prefix, and restore
+the selected archive into a private temporary directory. Validate instance UUID,
+expected key names and fingerprint before importing its two Secrets. Delete
+plaintext staging files. Never print the bundle or put it in Git. The broker
+blocks silent regeneration once a world/version has been established.
+
+The `lobby-provisioning-capabilities` ConfigMap reports protocol/release/pool
+readiness. Disabled broker settings or an absent immutable release keep readiness
+false. The API checks this contract before reserving a creation. Promotion must
+build both runtime and operator/worker images, add a **new** immutable catalogue
+key `pz-steam-26486687-lobby-r1`, and pin the matching CRD source/image digests.
+Never mutate the previously used `pz-steam-26486687-r1` entry. The new key uses the
+same verified Steam binary artifact with the updated operation scripts.
+
+The infrastructure preparation uses twenty fixed pairs: public UDP20000–20039
+to NodePorts31000–31039. Instance creation does not change VM boot inputs. A
+DNS-only wildcard points instance UUID names to `play.lab.bingo`; GaaS owns that
+endpoint's A record. The controller confirms each instance hostname resolves to
+the current gateway address before starting it. RCON is not forwarded. Before
+activation verify Cloudflare permissions for lab.bingo, wildcard ownership and
+Tailscale access to this exact NodePort pool. Expanding the pool remains an
+explicit infrastructure operation, not an automatic VM replacement.
+
+Application slot quotas are distinct from physical disk capacity and backup
+retention. The existing local-path limitations and non-enforcing Flannel policy
+must be addressed before untrusted hosting. New profiles/flags are disabled in
+infrastructure until the reviewed rollout; this branch does not change a live
+cluster by itself.
+
+### Validation
+
+`python3 -m gaas.probe_lobby_r2` performs only reads: a permitted object, a refused
+foreign prefix, and Restic listing with temporary credentials. It emits bounded
+status values. `python3 -m gaas.probe_lobby_keys` creates only disposable test
+keys in a new dedicated R2 prefix, verifies their backup/restore and prunes its
+snapshots. No game world, cloud VM or public route is involved. Empty repository
+config/key metadata may remain after pruning.
+
+`python3 -m gaas.accept_lobby_instance` performs the owner-requested pod/R2
+acceptance in a run-labeled namespace. It mounts these prepared scripts into the
+already pinned runtime image, installs the known artifact, creates a new world,
+backs it up and verifies restoration, removes only that test's world directory,
+restores the exact snapshot and starts it again. No GameRoom/Service/DNS/NodePort
+or cloud gateway is created. This tests the operation protocol, not image
+packaging or a real Steam-client join. State/receipt are private under
+`.runtime/lobby-acceptance*.json`; logs contain only bounded phase records.
+On interruption rerun using the same state, never a production namespace. Keep
+the credential Secret until R2 cleanup has completed. If leases expired, mint
+new leases from the existing parent while preserving the world password in the
+run Secret; do not initialize another repository or regenerate its password.
+The driver prunes its scoped snapshots, deletes its exact namespace and verifies
+PV reclamation before writing success. It needs the established labprod context,
+Helm/PyYAML and existing release/bucket inputs from the owning runbook. Its PVC
+request is not a physical quota; it checks filesystem headroom before copying.
+The synthetic test world and its test keys are disposable generated state.

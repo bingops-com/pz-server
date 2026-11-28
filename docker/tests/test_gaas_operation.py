@@ -141,3 +141,34 @@ class OperationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class NewWorldOperationTests(unittest.TestCase):
+    setUp=OperationTests.setUp
+    def test_explicit_new_world_is_atomic_and_idempotent(self):
+        def execute(args,**_):
+            if args[:2]==['restic','snapshots']:return '[]'
+            return ''
+        def generate(root):world(root/'Zomboid')
+        with patch.object(operation,'run',side_effect=execute) as run,patch.object(operation,'steam_build',return_value='200'),patch.object(operation,'create_world',side_effect=generate):
+            result=operation.operate('InitializeWorld','request','logical-world')
+            self.assertTrue(result['worldReady']);before=run.call_count
+            self.assertTrue(operation.operate('InitializeWorld','repeat','logical-world')['worldReady'])
+            self.assertEqual(run.call_count,before)
+            with self.assertRaises(ValueError):operation.operate('InitializeWorld','request','another-world')
+
+    def test_new_world_refuses_nonempty_remote_repository(self):
+        def execute(args,**_):return '[{"id":"existing"}]' if args[:2]==['restic','snapshots'] else ''
+        with patch.object(operation,'run',side_effect=execute),patch.object(operation,'create_world') as generate:
+            with self.assertRaises(ValueError):operation.operate('InitializeWorld','request','world')
+            generate.assert_not_called()
+        self.assertFalse((self.root/'Zomboid').exists())
+
+    def test_credentials_or_transport_failure_never_generates_a_world(self):
+        with patch.object(operation,'run',side_effect=RuntimeError('private failure')),patch.object(operation,'create_world') as generate:
+            with self.assertRaises(RuntimeError):operation.operate('InitializeWorld','request','world')
+            generate.assert_not_called()
+
+    def test_restore_failure_never_initializes_repository(self):
+        with patch.object(operation,'run',side_effect=RuntimeError('private failure')) as run:
+            with self.assertRaises(RuntimeError):operation.operate('RestoreWorld','request','world')
+            self.assertEqual(run.call_args.args[0][:2],['restic','restore'])

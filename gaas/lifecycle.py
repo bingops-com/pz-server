@@ -60,7 +60,7 @@ def decide(room: dict, observed: dict, releases: dict) -> Decision:
         return result('Blocked')
     if observed.get('activeOperation'):
         if observed.get('activeOperationIsCurrent'):
-            phase = {'RestoreWorld': 'Restoring', 'InstallRelease': 'Updating',
+            phase = {'RestoreWorld': 'Restoring', 'InitializeWorld':'Initializing', 'InstallRelease': 'Updating',
                      'BackupStoppedWorld': 'BackingUp'}[observed['activeOperation']]
             return result(phase)
         return result('WaitingForOperation')
@@ -98,6 +98,10 @@ def decide(room: dict, observed: dict, releases: dict) -> Decision:
             return result("Finalized" if deleting else "Suspended", holds=False)
 
     if not world_ready:
+        if spec.get('world', {}).get('bootstrap', 'Restore') == 'New' and not observed.get('everStarted'):
+            if observed.get('installedReleaseRequest') != identity:
+                return result('Updating', 'InstallRelease')
+            return result('Initializing', 'InitializeWorld')
         return result("Restoring", "RestoreWorld")
     if changing:
         if observed.get("installedReleaseRequest") != identity:
@@ -122,7 +126,7 @@ def shared_gateway_required(decisions: list[Decision], inventory_complete: bool)
 
 def validate_terraform_plan(plan: dict, *, enabled: bool, expected_name: str,
                             resource_policy: str = "retained", phase: str = "steady",
-                            dns_names: set[str] | None = None) -> list[dict]:
+                            dns_names: set[str] | None = None, dns_zone: str = "bingops.com") -> list[dict]:
     """Validate a private terraform-show JSON value; never return secret values.
 
     Automatic VM replacement (e.g. a forwarding change) is intentionally
@@ -176,7 +180,7 @@ def validate_terraform_plan(plan: dict, *, enabled: bool, expected_name: str,
             if resource_policy == 'ephemeral' and kind == 'hcloud_primary_ip' and attributes.get('type') != 'ipv4':
                 raise ValueError('Only the owned primary IPv4 is disposable')
             if resource_policy == 'ephemeral' and record:
-                valid_names = {record.group(1), record.group(1) + '.bingops.com'}
+                valid_names = {record.group(1), record.group(1) + '.' + dns_zone}
                 if attributes.get('name') not in valid_names or attributes.get('type') != 'A' or attributes.get('proxied'):
                     raise ValueError('Unexpected disposable DNS record')
         if not enabled and resource.get('type') == 'hcloud_server' and 'create' in actions:

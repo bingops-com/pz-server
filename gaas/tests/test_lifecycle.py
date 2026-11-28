@@ -176,3 +176,18 @@ class TerraformSafetyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class NewWorldLifecycleTests(unittest.TestCase):
+    def test_new_world_installs_before_explicit_initialization(self):
+        desired=room();desired['spec']['world']={'bootstrap':'New'}
+        first=decide(desired,{},RELEASES)
+        self.assertEqual(first.operation,'InstallRelease')
+        live={'installedReleaseRequest':first.request_id,'version':'release-one'}
+        self.assertEqual(decide(desired,live,RELEASES).operation,'InitializeWorld')
+        live.update(everStarted=True)
+        self.assertEqual(decide(desired,live,RELEASES).operation,'RestoreWorld')
+
+    def test_restore_failure_never_authorizes_a_new_world(self):
+        desired=room();desired['spec']['world']={'bootstrap':'Restore'}
+        result=decide(desired,{'error':'RestoreWorld failed'},RELEASES)
+        self.assertEqual(result.phase,'Blocked');self.assertIsNone(result.operation)

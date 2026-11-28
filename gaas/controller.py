@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import socket
 from pathlib import Path
 import time
 import uuid
@@ -10,6 +11,7 @@ import uuid
 from gaas.gateway import Gateway
 from gaas.kube import Kube
 from gaas.lifecycle import Decision, FINALIZER, decide, request_id, shared_gateway_required
+from gaas.lobby_secrets import LobbySecrets
 from gaas.runtime import Zomboid, image_valid
 
 RESOURCE = 'gamerooms.gaming.bingops.com'
@@ -87,6 +89,13 @@ class Controller:
         decisions, reports = [], []
         if self.apply and not self.leader.acquire():
             return [{'phase': 'Standby'}]
+        if self.apply:
+            lobby=settings.get('lobby',{})
+            contract={'protocol':2,'ready':bool(lobby.get('enabled') and lobby.get('workerProtocol')==2 and image_valid(releases.get(lobby.get('release')))),'release':lobby.get('release'),'dnsZone':'play.lab.bingo','nodeStart':31000,'nodeEnd':31039,'publicStart':20000,'backupLimitsEnforced':False}
+            name='lobby-provisioning-capabilities';data={'contract.json':json.dumps(contract,sort_keys=True)}
+            existing=self.kube.get('configmap',name,self.namespace)
+            if existing is None:self.kube.create({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':name,'namespace':self.namespace},'data':data})
+            elif existing.get('data')!=data:self.kube.patch('configmap',name,self.namespace,{'data':data})
         for room in managed:
             meta, spec = room['metadata'], room['spec']
             try:
@@ -119,11 +128,23 @@ class Controller:
                         'resourceVersion': meta['resourceVersion'], 'finalizers': meta.get('finalizers', []) + [FINALIZER]}})
                     reports.append({'room': meta['name'], 'phase': 'ProtectingWorld'})
                     continue
-                if self.apply and not stopping and image_valid(release):
-                    self.runtime.ensure(room, release)
+                if self.apply and (image_valid(release) or stopping and image_valid(active)):
+                    credentials_ready=LobbySecrets(self.kube,self.namespace,settings.get('lobby',{})).ensure(room,release if image_valid(release) else active)
+                    if credentials_ready is False and not stopping:
+                        decisions.append(Decision('ProtectingCredentials',None,'',bool(room.get('status',{}).get('gatewayRequired'))))
+                        status=dict(room.get('status',{}),phase='ProtectingCredentials',observedGeneration=meta['generation'])
+                        self.kube.patch(RESOURCE,meta['name'],meta['namespace'],{'status':status},status=True)
+                        reports.append({'room':meta['name'],'phase':'ProtectingCredentials'})
+                        continue
+                    if not stopping:self.runtime.ensure(room, release)
                 purpose = 'delete' if meta.get('deletionTimestamp') else 'suspend' if stopping else 'release:' + spec['version']
                 identity = request_id(room, purpose)
-                observed = self.runtime.observe(room, releases, identity, gateway.ready)
+                endpoint_ready=gateway.ready
+                hostname=spec.get('network',{}).get('hostname')
+                if hostname and endpoint_ready:
+                    try:endpoint_ready=gateway.state.get('publicIPv4') in {value[4][0] for value in socket.getaddrinfo(hostname,None,socket.AF_INET)}
+                    except OSError:endpoint_ready=False
+                observed = self.runtime.observe(room, releases, identity, endpoint_ready)
                 decision = decide(room, observed, releases)
                 if self.apply:
                     if decision.operation:
@@ -132,7 +153,8 @@ class Controller:
                                   message=observed.get('error', '') if decision.phase == 'Blocked' else '',
                                   worldReady=observed.get('worldReady', False), version=observed.get('version'),
                                   backup=observed.get('backup', {}), gatewayRequired=decision.needs_gateway,
-                                  gatewayPhase=gateway.phase, gatewayPublicIPv4=gateway.state.get('publicIPv4'),
+                                  gatewayPhase='WaitingForDNS' if gateway.ready and not endpoint_ready else gateway.phase, gatewayPublicIPv4=gateway.state.get('publicIPv4'),
+                                  gatewayPublicHostnames=([hostname] if hostname and endpoint_ready else gateway.state.get('publicHostnames',[]) if not hostname else []),
                                   everStarted=room.get('status', {}).get('everStarted', False) or observed.get('podExists', False))
                     if observed.get('version') in releases:
                         status['activeRelease'] = releases[observed['version']]

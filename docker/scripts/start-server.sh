@@ -10,14 +10,15 @@ set -euo pipefail
 # It derives the default from the passwd home of its user (/home/pz), not from
 # $HOME, so without -cachedir it writes inside the container: nothing reaches
 # the volume, the files written below are ignored and backups stay empty.
-cache_dir="${HOME}/Zomboid"
+data_dir="${PZ_DATA_DIR:-/data}"
+cache_dir="${data_dir}/Zomboid"
 config_dir="${cache_dir}/Server"
 
-while [[ -e /data/.backup-lock ]]; do
-  lock_age=$(( $(date +%s) - $(stat -c %Y /data/.backup-lock) ))
+while [[ -e ${data_dir}/.backup-lock ]]; do
+  lock_age=$(( $(date +%s) - $(stat -c %Y ${data_dir}/.backup-lock) ))
   if (( lock_age > ${BACKUP_LOCK_MAX_AGE:-21600} )); then
     echo "Removing stale backup lock (${lock_age}s old)" >&2
-    rm -f /data/.backup-lock
+    rm -f ${data_dir}/.backup-lock
     break
   fi
   echo "Backup in progress; delaying server startup"
@@ -34,8 +35,8 @@ fi
 sed -i '/^Password=/d;/^RCONPassword=/d' "${config_dir}/${SERVER_NAME}.ini"
 printf 'Password=%s\nRCONPassword=%s\n' "${SERVER_PASSWORD}" "${RCON_PASSWORD}" >> "${config_dir}/${SERVER_NAME}.ini"
 
-control_fifo=/data/pz-control
-running_marker=/data/.server-running
+control_fifo="${data_dir}/pz-control"
+running_marker="${data_dir}/.server-running"
 rm -f "${control_fifo}"
 mkfifo "${control_fifo}"
 exec 3<>"${control_fifo}"

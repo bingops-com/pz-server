@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from gaas.lobby_secrets import binary_secret
 from gaas.kube import job_state, receipt
 from gaas.lifecycle import release_valid as image_valid
 
@@ -42,6 +43,10 @@ def rendered(room, release, chart):
     values['server'] = dict(values.get('server', {}), name=room['spec']['world']['serverName'],
                             secret={'existingSecret': room['spec']['serverCredentialsSecretRef']})
     values['service'] = {'type': 'NodePort', 'nodePorts': ports}
+    if room['metadata'].get('labels',{}).get('lobby.bingo/instance-id'):
+        public=network['publicPorts']
+        values['server']['ports']={'game':public['game'],'direct':public['direct'],'rcon':27015}
+        values['server']['ini']=dict(values['server'].get('ini',{}),DefaultPort=public['game'],UDPPort=public['direct'],Public=False)
     values['backup'] = {'enabled': True, 'endpoint': 'https://' + url.netloc, 'bucket': parts[0],
                         'prefix': parts[1] if len(parts) > 1 else '',
                         'secret': {'existingSecret': room['spec']['world']['credentialsSecretRef']}}
@@ -105,6 +110,7 @@ class Zomboid:
             else:
                 self.kube.create(obj)
 
+
     def job_name(self, room, action, identity):
         return 'gaas-' + room['metadata']['uid'][:8] + '-' + action.lower()[:12] + '-' + identity[:16]
 
@@ -118,7 +124,7 @@ class Zomboid:
                 continue
             for container in job['spec']['template']['spec']['containers']:
                 action = next((e.get('value') for e in container.get('env', []) if e['name'] == 'GAAS_ACTION'), None)
-                if action in ('RestoreWorld', 'InstallRelease', 'BackupStoppedWorld'):
+                if action in ('RestoreWorld', 'InitializeWorld', 'InstallRelease', 'BackupStoppedWorld'):
                     active.append((job, action))
         return active
 
@@ -132,7 +138,7 @@ class Zomboid:
         pods = self.kube.listing('pods', namespace, UID_LABEL + '=' + room['metadata']['uid'])
         game_pods = [p for p in pods if any(c['name'] == 'pz-server' for c in p['spec']['containers'])]
         status = room.get('status', {})
-        observed = {'worldReady': status.get('worldReady', False), 'version': status.get('version'),
+        observed = {'everStarted':status.get('everStarted',False),'worldReady': status.get('worldReady', False), 'version': status.get('version'),
                     'activeRelease': status.get('activeRelease'),
                     'backup': status.get('backup', {}), 'running': bool(server and server['spec']['replicas']),
                     'podExists': bool(game_pods), 'gatewayReady': gateway_ready,
@@ -148,7 +154,7 @@ class Zomboid:
         # Readiness must correspond to the current StatefulSet generation.
         if server and server.get('status', {}).get('observedGeneration') != server['metadata']['generation']:
             observed['ready'] = False
-        for action in ('RestoreWorld', 'InstallRelease', 'BackupStoppedWorld'):
+        for action in ('RestoreWorld', 'InitializeWorld', 'InstallRelease', 'BackupStoppedWorld'):
             job = self.kube.get('job', self.job_name(room, action, identity), namespace)
             state = job_state(job)
             if state == 'Failed':
@@ -157,7 +163,7 @@ class Zomboid:
                 value = receipt(self.kube.logs(job['metadata']['name'], namespace), 'GAAS_RESULT_JSON=')
                 if value.get('requestId') != identity or value.get('action') != action or value.get('worldId') != room['spec']['world']['id']:
                     raise ValueError('Game operation receipt identity mismatch')
-                if action == 'RestoreWorld':
+                if action in ('RestoreWorld','InitializeWorld'):
                     observed['worldReady'] = value['worldReady']
                 elif action == 'InstallRelease':
                     if value.get('version') != room['spec']['version']:
@@ -195,7 +201,7 @@ class Zomboid:
             return
         if action == 'EnsureGateway' or action is None:
             return
-        if action not in ('RestoreWorld', 'InstallRelease', 'BackupStoppedWorld'):
+        if action not in ('RestoreWorld', 'InitializeWorld', 'InstallRelease', 'BackupStoppedWorld'):
             raise ValueError('Unsupported runtime action')
         job_name = self.job_name(room, action, decision.request_id)
         if self.kube.get('job', job_name, namespace):
@@ -210,7 +216,7 @@ class Zomboid:
             raise ValueError('Runtime release for this operation is unavailable')
         world = room['spec']['world']
         env = { 'GAAS_ACTION': action, 'GAAS_REQUEST_ID': decision.request_id, 'GAAS_WORLD_ID': world['id'],
-                'GAAS_SERVER_NAME': world['serverName'],
+                'GAAS_SERVER_NAME': world['serverName'], 'SERVER_NAME':world['serverName'],
                 'GAAS_VERSION': room['spec']['version'], 'GAAS_STEAM_BUILD_ID': release['steamBuildId'],
                 'GAAS_BINARY_REPOSITORY': release['binaryRepository'], 'GAAS_BINARY_SNAPSHOT': release['binarySnapshot'],
                 'RESTIC_REPOSITORY': world['repository'], 'RESTIC_SNAPSHOT': world.get('restoreSnapshot', 'latest'),
@@ -226,9 +232,14 @@ class Zomboid:
                 'containers': [{'name': 'operation', 'image': release['runtimeImage'],
                     'command': ['/usr/local/bin/gaas-operation'],
                     'env': [{'name': key, 'value': value} for key, value in env.items()],
-                    'envFrom': [{'secretRef': {'name': world['credentialsSecretRef']}}],
+                    'envFrom': [{'secretRef': {'name': (binary_secret(release) if room['metadata'].get('labels',{}).get('lobby.bingo/instance-id') else release.get('credentialsSecretRef',world['credentialsSecretRef'])) if action=='InstallRelease' else world['credentialsSecretRef']}}]+([{'secretRef':{'name':room['spec']['serverCredentialsSecretRef']}}] if action=='InitializeWorld' else []),
                     'resources': {'requests': {'cpu': '100m', 'memory': '256Mi'}, 'limits': {'memory': '2Gi'}},
                     'securityContext': {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}},
                     'volumeMounts': [{'name': 'data', 'mountPath': '/data'}]}],
                 'volumes': [{'name': 'data', 'persistentVolumeClaim': {'claimName': n['volume']}}]}}}}
+        if action=='InitializeWorld':
+            pod=obj['spec']['template']['spec'];container=pod['containers'][0]
+            container['resources']=copy.deepcopy(release.get('chartValues',{}).get('resources',{'requests':{'cpu':'1','memory':'8Gi'},'limits':{'cpu':'4','memory':'16Gi'}}))
+            pod['volumes'].append({'name':'config','configMap':{'name':n['server']+'-config'}})
+            container['volumeMounts'].append({'name':'config','mountPath':'/config','readOnly':True})
         self.kube.create(obj)

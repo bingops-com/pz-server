@@ -80,7 +80,7 @@ def inventory(context: str | None = None) -> dict:
 def execute(workdir: Path, *, enabled: bool, expected_name: str, state_namespace: str,
             state_suffix: str, gateway: str = "shared", context: str | None = None,
             apply: bool = False, resource_policy: str = 'retained', phase: str = 'steady',
-            dns_names: set[str] | None = None) -> dict:
+            dns_names: set[str] | None = None, dns_zone: str = "bingops.com") -> dict:
     validate_backend(workdir, state_namespace, state_suffix)
     if resource_policy not in {'retained', 'ephemeral'} or phase not in {'steady', 'withdraw', 'release'}:
         raise ValueError('Invalid resource policy or gateway transition')
@@ -105,7 +105,7 @@ def execute(workdir: Path, *, enabled: bool, expected_name: str, state_namespace
             command(["terraform", "plan", "-input=false", "-lock-timeout=60s", *variables, "-out=" + plan_path], workdir)
             private_plan = json.loads(command(["terraform", "show", "-json", plan_path], workdir))
             summary = validate_terraform_plan(private_plan, enabled=enabled, expected_name=expected_name,
-                                              resource_policy=resource_policy, phase=phase, dns_names=dns_names)
+                                              resource_policy=resource_policy, phase=phase, dns_names=dns_names, dns_zone=dns_zone)
             ttl = max([0] + [300 if attrs.get('ttl', 1) == 1 else int(attrs.get('ttl', 300) or 300)
                              for r in private_plan.get('resource_changes', []) if r['address'].startswith('cloudflare_record.public_services[')
                              for attrs in [r['change'].get('before'), r['change'].get('after')] if attrs])

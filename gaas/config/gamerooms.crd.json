@@ -147,6 +147,20 @@
                             "message": "The restored game server name is immutable"
                           }
                         ]
+                      },
+                      "bootstrap": {
+                        "type": "string",
+                        "enum": [
+                          "Restore",
+                          "New"
+                        ],
+                        "default": "Restore",
+                        "x-kubernetes-validations": [
+                          {
+                            "rule": "self == oldSelf",
+                            "message": "The bootstrap mode is immutable"
+                          }
+                        ]
                       }
                     }
                   },
@@ -221,6 +235,11 @@
                             "message": "Public ports must differ"
                           }
                         ]
+                      },
+                      "hostname": {
+                        "type": "string",
+                        "maxLength": 253,
+                        "pattern": "^[a-z0-9][a-z0-9.-]*[a-z0-9]$"
                       }
                     }
                   }

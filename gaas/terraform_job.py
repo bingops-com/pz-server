@@ -61,7 +61,8 @@ def main():
                      expected_name=config['expectedName'], state_namespace=namespace,
                      state_suffix=suffix, gateway=config.get('name', 'shared'), apply=True,
                      resource_policy=policy, phase=phase,
-                     dns_names=set(config['variables'].get('public_dns_records', [])))
+                     dns_names=set(config['variables'].get('public_dns_records', [])),
+                     dns_zone=config['variables'].get('public_dns_zone','bingops.com'))
     print('GAAS_TERRAFORM_RESULT_JSON=' + json.dumps(result))
 
 
