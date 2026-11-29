@@ -5,7 +5,9 @@ import subprocess
 
 class Kube:
     def __init__(self, context=None):
-        self.prefix = ['kubectl'] + (['--context', context] if context else []) + ['--request-timeout=15s']
+        # Cluster override flags disable kubectl's implicit in-cluster fallback.
+        # The subprocess deadline below bounds calls without changing that config.
+        self.prefix = ['kubectl'] + (['--context', context] if context else [])
         self.mutation_guard = None
 
     def guard(self,kind):
