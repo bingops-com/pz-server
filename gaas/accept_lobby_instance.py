@@ -5,6 +5,7 @@ are confined to the generated run namespace and a new Restic prefix.
 """
 import base64
 import json
+import os
 import secrets
 import subprocess
 import time
@@ -14,7 +15,8 @@ from gaas.kube import Kube,job_state
 from gaas.lobby_secrets import temporary
 
 ROOT=Path(__file__).resolve().parents[1]
-STATE=ROOT/'.runtime/lobby-acceptance.json'
+STATE=ROOT/'.runtime'/os.environ.get('LOBBY_ACCEPTANCE_STATE','lobby-acceptance.json')
+if STATE.parent.resolve()!=(ROOT/'.runtime').resolve() or STATE.suffix!='.json':raise ValueError('Private runtime state path required')
 
 RUNNER=r'''
 import hashlib,json,os,runpy,shutil,time
@@ -24,8 +26,9 @@ def env(which):
  for key in list(os.environ):
   if key.startswith('AWS_') or key=='RESTIC_PASSWORD':os.environ.pop(key,None)
  os.environ.update(data[which]);os.environ['RESTIC_REPOSITORY']=config[which+'Repository']
-helpers=runpy.run_path('/config/new-operation.py',run_name='acceptance')
-os.environ.update({'GAAS_WORLD_ID':config['worldId'],'GAAS_SERVER_NAME':config['worldId'],'SERVER_NAME':config['worldId'],'GAAS_VERSION':'acceptance','GAAS_STEAM_BUILD_ID':config['release']['steamBuildId'],'GAAS_BINARY_REPOSITORY':config['release']['binaryRepository'],'GAAS_BINARY_SNAPSHOT':config['release']['binarySnapshot'],'RESTIC_CACHE_DIR':'/tmp/restic-cache','RESTIC_HOST':config['worldId'],'AWS_DEFAULT_REGION':'auto','GOMAXPROCS':'2','GAAS_START_SCRIPT':'/config/new-start-server.sh',**data.get('game',{})})
+packaged=config.get('packaged',False)
+helpers=runpy.run_path('/usr/local/bin/gaas-operation' if packaged else '/config/new-operation.py',run_name='acceptance')
+os.environ.update({'GAAS_WORLD_ID':config['worldId'],'GAAS_SERVER_NAME':config['worldId'],'SERVER_NAME':config['worldId'],'GAAS_VERSION':'acceptance','GAAS_STEAM_BUILD_ID':config['release']['steamBuildId'],'GAAS_BINARY_REPOSITORY':config['release']['binaryRepository'],'GAAS_BINARY_SNAPSHOT':config['release']['binarySnapshot'],'RESTIC_CACHE_DIR':'/tmp/restic-cache','RESTIC_HOST':config['worldId'],'AWS_DEFAULT_REGION':'auto','GOMAXPROCS':'2','STEAM_EXPECTED_BUILD_ID':config['release']['steamBuildId'],'GAAS_START_SCRIPT':'/usr/local/bin/start-server' if packaged else '/config/new-start-server.sh',**data.get('game',{})})
 def emit(**values):print('LOBBY_ACCEPTANCE_JSON='+json.dumps(values),flush=True)
 try:
  if mode=='install':
@@ -37,8 +40,14 @@ try:
   result=helpers['operate']('BackupStoppedWorld','acceptance-backup',config['worldId']);assert result['verified'];emit(phase='backup-restored-and-verified',seconds=time.monotonic()-start)
   shutil.rmtree('/data/Zomboid')
   os.environ['RESTIC_SNAPSHOT']=result['snapshot'];helpers['operate']('RestoreWorld','acceptance-restore',config['worldId']);assert hashlib.sha256(sentinel.read_bytes()).hexdigest()==expected
+  if packaged:
+   original_ready=helpers['create_world'].__globals__['rcon_ready']
+   def checked_ready():
+    if not original_ready():return False
+    helpers['run'](['/usr/local/bin/game-readiness']);return True
+   helpers['create_world'].__globals__['rcon_ready']=checked_ready;os.environ['GAAS_REQUIRE_WORLD_MARKER']='true'
   helpers['create_world'](Path('/data'));helpers['check_world'](Path('/data/Zomboid'));assert sentinel.read_text()==config['instanceId']
-  emit(phase='cycle-complete',verified=True,newWorldStarted=True,worldRestored=True,restoredWorldStarted=True,seconds=time.monotonic()-start)
+  emit(phase='cycle-complete',verified=True,newWorldStarted=True,worldRestored=True,restoredWorldStarted=True,packagedReadinessPassed=packaged,seconds=time.monotonic()-start)
  else:
   if os.environ.get('SKIP_WORLD_CLEANUP')=='true':emit(phase='cleanup-complete',snapshots=0,verified=True,worldNeverStarted=True);raise SystemExit(0)
   env('world');run=helpers['run'];snapshots=json.loads(run(['restic','snapshots','--json']))
@@ -55,13 +64,13 @@ except Exception as error:
 def setup(kube):
  if STATE.exists():return json.loads(STATE.read_text())
  identity=str(uuid.uuid4());tag=identity.replace('-','')[:10];namespace='lobby-accept-'+tag
- catalog=json.loads(kube.get('configmap','gaas-release-catalog','gaming')['data']['releases.json']);release=catalog['pz-steam-26486687-r1']
+ catalog=json.loads(kube.get('configmap','gaas-release-catalog','gaming')['data']['releases.json']);release=catalog[os.environ.get('LOBBY_ACCEPTANCE_RELEASE','pz-steam-26486687-r1')];packaged=os.environ.get('LOBBY_ACCEPTANCE_PACKAGED')=='true'
  source=kube.get('secret','pz-r2-credentials','gaming')['data'];parent={key:base64.b64decode(source[key]).decode() for key in ('AWS_ACCESS_KEY_ID','AWS_SECRET_ACCESS_KEY','RESTIC_PASSWORD')}
  repo=release['binaryRepository'].rsplit('/',1)[0]+'/lobby-accept-'+tag+'/world'
  world_key=secrets.token_urlsafe(32);world,_=temporary(parent,repo,write=True);binary,_=temporary(parent,release['binaryRepository'],write=False)
- config={'instanceId':identity,'worldId':'i-'+identity.replace('-',''),'release':release,'worldRepository':repo,'binaryRepository':release['binaryRepository']}
+ config={'packaged':packaged,'instanceId':identity,'worldId':'i-'+identity.replace('-',''),'release':release,'worldRepository':repo,'binaryRepository':release['binaryRepository']}
  data={'world':{**world,'RESTIC_PASSWORD':world_key},'binary':{**binary,'RESTIC_PASSWORD':parent['RESTIC_PASSWORD']},'game':{key:secrets.token_urlsafe(24) for key in ('ADMIN_PASSWORD','SERVER_PASSWORD','RCON_PASSWORD')}}
- state={'namespace':namespace,'instanceId':identity,'repository':repo,'image':release['runtimeImage'],'volumes':[]}
+ state={'namespace':namespace,'instanceId':identity,'repository':repo,'image':release['runtimeImage'],'packaged':packaged,'volumes':[]}
  STATE.parent.mkdir(parents=True,exist_ok=True);STATE.write_text(json.dumps(state,indent=2)+'\n');STATE.chmod(0o600)
  kube.create({'apiVersion':'v1','kind':'Namespace','metadata':{'name':namespace,'labels':{'app.kubernetes.io/name':'lobby-acceptance','lobby.bingo/run':tag,'pod-security.kubernetes.io/enforce':'restricted'}}})
  kube.create({'apiVersion':'v1','kind':'ResourceQuota','metadata':{'name':'bounded-acceptance','namespace':namespace},'spec':{'hard':{'requests.cpu':'2','limits.cpu':'8','requests.memory':'16Gi','limits.memory':'32Gi','requests.storage':'24Gi','persistentvolumeclaims':'1','count/jobs.batch':'3'}}})
@@ -72,7 +81,8 @@ def setup(kube):
  if rendered.returncode:raise RuntimeError('Private configuration rendering failed')
  import yaml
  template=next(obj for obj in yaml.safe_load_all(rendered.stdout) if obj and obj['kind']=='ConfigMap')['data']
- template.update({'new-operation.py':(ROOT/'docker/scripts/gaas-operation.py').read_text(),'runner.py':RUNNER,'new-start-server.sh':(ROOT/'docker/scripts/start-server.sh').read_text()})
+ template['runner.py']=RUNNER
+ if not packaged:template.update({'new-operation.py':(ROOT/'docker/scripts/gaas-operation.py').read_text(),'new-start-server.sh':(ROOT/'docker/scripts/start-server.sh').read_text()})
  kube.create({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':'acceptance-code','namespace':namespace},'data':template})
  kube.create({'apiVersion':'v1','kind':'PersistentVolumeClaim','metadata':{'name':'world','namespace':namespace},'spec':{'accessModes':['ReadWriteOnce'],'storageClassName':'local-path','resources':{'requests':{'storage':'24Gi'}}}})
  return state
@@ -111,8 +121,8 @@ def main():
   if kube.get('namespace',namespace,'default') is None and (not volume or kube.get('pv',volume,'default') is None):break
   time.sleep(2)
  else:raise RuntimeError('Namespace/PV cleanup still pending')
- receipt={'cyclePassed':cycle=='Complete','installRecords':install_records,'records':records,'cleanup':cleanup_records,'namespaceDeleted':True,'pvReclaimed':True,'publicResourcesCreated':False,'retiredWorldReadOrChanged':False}
- (STATE.parent/'lobby-acceptance-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n');print(json.dumps({'acceptancePassed':receipt['cyclePassed'],'cleanupVerified':True}),flush=True)
+ receipt={'runtimeImage':state['image'],'packagedExecutables':state.get('packaged',False),'cyclePassed':cycle=='Complete','installRecords':install_records,'records':records,'cleanup':cleanup_records,'namespaceDeleted':True,'pvReclaimed':True,'publicResourcesCreated':False,'retiredWorldReadOrChanged':False}
+ STATE.with_name(STATE.stem+'-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n');print(json.dumps({'acceptancePassed':receipt['cyclePassed'],'cleanupVerified':True}),flush=True)
  return receipt['cyclePassed']
 
 if __name__=='__main__':

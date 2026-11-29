@@ -341,3 +341,11 @@ The application reader is restricted to `lobby-connection-<UUID without dashes>`
 a one-field SERVER_PASSWORD projection regenerated from the permanent game key.
 It cannot read the RCON/admin credential Secret, provider leases or recovery keys.
 The projection is derived state; restoring the game key reconstructs it.
+
+The disposable acceptance also supports `LOBBY_ACCEPTANCE_PACKAGED=true`,
+`LOBBY_ACCEPTANCE_RELEASE=pz-steam-26486687-lobby-r1` and a fresh ignored JSON
+filename in `LOBBY_ACCEPTANCE_STATE`. That mode mounts only configuration and its
+runner, uses the published runtime entrypoints and invokes `game-readiness` while
+the restored test engine is running. Its normal startup marker guard is enabled
+for that restart. No source script overrides or public resources are involved;
+the same exact-prefix cleanup and namespace/PV checks remain mandatory.
