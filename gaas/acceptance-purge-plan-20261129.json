@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "instanceId": "eaf627ad-4691-44d4-a873-f3c187445e9e",
+  "namespace": "lobby-purge-eaf627ad",
+  "roomName": "i-eaf627ad469144d4a873f3c187445e9e",
+  "repositoryRoot": "s3:https://4d31056d6b4bf143606ff3ca757e0b8c.r2.cloudflarestorage.com/bingops-pz-labprod/lobby-lifecycle-acceptance/eaf627ad-4691-44d4-a873-f3c187445e9e",
+  "sourceNamespace": "gaming",
+  "parentSecretRef": "pz-r2-credentials",
+  "image": "ghcr.io/bingops-com/pz-server@sha256:3cae2e8df3c15c9c4afbb3e953ef159cadfbd6a61c83dd2c222b20c6a2cf1d82"
+}
