@@ -349,3 +349,10 @@ runner, uses the published runtime entrypoints and invokes `game-readiness` whil
 the restored test engine is running. Its normal startup marker guard is enabled
 for that restart. No source script overrides or public resources are involved;
 the same exact-prefix cleanup and namespace/PV checks remain mandatory.
+
+
+UUID-based instance names can produce backup CronJob names longer than
+Kubernetes' 52-character limit. The runtime bounds only the CronJob name with a
+stable hash suffix and uses that same identity for observation, suspension and
+resumption. Existing short names and all StatefulSet/Service/PVC names remain
+unchanged; partially provisioned instances resume without replacing world data.

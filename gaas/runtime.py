@@ -23,7 +23,11 @@ def names(room):
     release = 'gaas-' + room['metadata']['name'][:24] + '-' + uid[:8]
     world = room['spec']['world']['id']
     volume = 'gaas-world-' + world[:32] + '-' + hashlib.sha256(world.encode()).hexdigest()[:8]
-    return {'release': release, 'server': release + '-pz-server', 'volume': volume}
+    server=release+'-pz-server'
+    backup=server+'-backup'
+    # CronJob names reserve eleven characters for generated Job suffixes.
+    if len(backup)>52:backup=backup[:43]+'-'+hashlib.sha256(backup.encode()).hexdigest()[:8]
+    return {'release': release, 'server': server, 'backup': backup, 'volume': volume}
 
 
 def rendered(room, release, chart):
@@ -75,6 +79,7 @@ def rendered(room, release, chart):
             obj['spec']['replicas'] = 0
             template = obj['spec']['template']
         elif obj['kind'] == 'CronJob':
+            obj['metadata']['name']=n['backup']
             obj['spec']['suspend'] = True
             template = obj['spec']['jobTemplate']['spec']['template']
         else:
@@ -145,7 +150,7 @@ class Zomboid:
         namespace = room['metadata']['namespace']
         n = names(room)
         server = self.kube.get('statefulset', n['server'], namespace)
-        cron = self.kube.get('cronjob', n['server'] + '-backup', namespace)
+        cron = self.kube.get('cronjob', n['backup'], namespace)
         if server and server['metadata'].get('labels', {}).get(UID_LABEL) != room['metadata']['uid']:
             raise ValueError('Workload ownership mismatch')
         pods = self.kube.listing('pods', namespace, UID_LABEL + '=' + room['metadata']['uid'])
@@ -191,9 +196,9 @@ class Zomboid:
         namespace, action = room['metadata']['namespace'], decision.operation
         n = names(room)
         if action in ('SuspendScheduledBackup', 'ResumeScheduledBackup'):
-            cron = self.kube.get('cronjob', n['server'] + '-backup', namespace)
+            cron = self.kube.get('cronjob', n['backup'], namespace)
             if cron:
-                self.kube.patch('cronjob', n['server'] + '-backup', namespace,
+                self.kube.patch('cronjob', n['backup'], namespace,
                                 {'spec': {'suspend': action == 'SuspendScheduledBackup'}})
             return
         if action == 'Stop':

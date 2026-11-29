@@ -7,6 +7,19 @@ from gaas.tests.test_lifecycle import room as lifecycle_room,ready,RELEASES
 from gaas.tests.test_controller import room,RELEASE,CHART,FakeKube
 
 class HealthTests(unittest.TestCase):
+    def test_uuid_instance_backup_name_fits_kubernetes_and_remains_controllable(self):
+        value=room('i-'+'a'*32);value['metadata']['uid']='12345678-1234-1234-1234-123456789abc'
+        runtime=Zomboid(FakeKube(),CHART)
+        objects=rendered(value,dict(RELEASE,healthProtocol=1),CHART)
+        cron=next(o for o in objects if o['kind']=='CronJob')
+        self.assertLessEqual(len(cron['metadata']['name']),52)
+        self.assertEqual(cron['metadata']['name'],names(value)['backup'])
+        self.assertEqual(names(room())['backup'],names(room())['server']+'-backup')
+        runtime.kube.create(cron)
+        runtime.perform(value,{},Mock(operation='ResumeScheduledBackup'),{})
+        self.assertFalse(runtime.kube.get('cronjob',cron['metadata']['name'],value['metadata']['namespace'])['spec']['suspend'])
+        runtime.perform(value,{},Mock(operation='SuspendScheduledBackup'),{})
+        self.assertTrue(runtime.kube.get('cronjob',cron['metadata']['name'],value['metadata']['namespace'])['spec']['suspend'])
     def test_probe_evidence_has_bound_identity_and_contains_no_game_payload_or_password(self):
         value=room();release=dict(RELEASE,healthProtocol=1)
         pod={'metadata':{'uid':'runtime-uid'},'spec':{'containers':[{'name':'pz-server','image':release['runtimeImage']}]},'status':{'podIP':'10.42.0.8'}}
