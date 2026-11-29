@@ -52,7 +52,7 @@ jobs:
         env:
           OPERATOR_IMAGE: ghcr.io/bingops-com/pz-server:operator-${{ github.sha }}
         run: |
-          docker run --rm --network none --platform linux/amd64 --entrypoint /bin/sh "$OPERATOR_IMAGE" -ec 'python3 -m unittest discover -s gaas/tests'
+          docker run --rm --network none --platform linux/amd64 --tmpfs /var/run/secrets/kubernetes.io/serviceaccount:uid=1000,gid=1000,mode=0700 -e LOBBY_INCLUSTER_TEST=true --entrypoint /bin/sh "$OPERATOR_IMAGE" -ec 'python3 -m unittest discover -s gaas/tests'
       - name: Verify packaged world checkpoint and restore without external networking
         env:
           RUNTIME_IMAGE: ghcr.io/bingops-com/pz-server:gaas-${{ github.sha }}
