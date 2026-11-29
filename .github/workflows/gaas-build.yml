@@ -52,7 +52,12 @@ jobs:
         env:
           OPERATOR_IMAGE: ghcr.io/bingops-com/pz-server:operator-${{ github.sha }}
         run: |
-          docker run --rm --network none --platform linux/amd64 --entrypoint /bin/sh "$OPERATOR_IMAGE" -ec 'python3 -m unittest gaas.tests.test_game_health'
+          docker run --rm --network none --platform linux/amd64 --entrypoint /bin/sh "$OPERATOR_IMAGE" -ec 'python3 -m unittest discover -s gaas/tests'
+      - name: Verify packaged world checkpoint and restore without external networking
+        env:
+          RUNTIME_IMAGE: ghcr.io/bingops-com/pz-server:gaas-${{ github.sha }}
+        run: |
+          docker run --rm --network none --platform linux/amd64 --entrypoint python3 -e LOBBY_TEST_IN_CONTAINER=true -v "$PWD/docker/tests/test_checkpoint_roundtrip.py:/tmp/test-checkpoint.py:ro" "$RUNTIME_IMAGE" /tmp/test-checkpoint.py
       - name: Verify locked providers initialize without network or credentials
         env:
           OPERATOR_IMAGE: ghcr.io/bingops-com/pz-server:operator-${{ github.sha }}

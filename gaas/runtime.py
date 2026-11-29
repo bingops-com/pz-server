@@ -106,6 +106,13 @@ class Zomboid:
         self.kube, self.chart = kube, Path(chart)
 
     def ensure(self, room, release):
+        if release.get('recoveryProtocol')==1:
+            status=room.get('status',{});pvc=self.kube.get('pvc',names(room)['volume'],room['metadata']['namespace'])
+            if pvc and pvc['metadata'].get('deletionTimestamp'):raise ValueError('Previous work volume is still being removed')
+            changed=pvc is None or status.get('worldVolumeUid') and pvc['metadata']['uid']!=status['worldVolumeUid']
+            planned=status.get('phase')=='Suspended' and (status.get('workloadRelease') or {}).get('complete') is True
+            valuable=status.get('everStarted') or status.get('worldReady') or status.get('recoveryPoint') or room['metadata'].get('annotations',{}).get('lobby.bingo/world-established')
+            if valuable and changed and not planned:raise ValueError('Unexpected working-volume loss requires explicit recovery')
         objects = rendered(room, release, self.chart)
         # Service allocation is checked before creating a StatefulSet.
         order = {'PersistentVolumeClaim': 0, 'ConfigMap': 1, 'Service': 2, 'CronJob': 3, 'StatefulSet': 4}
@@ -146,6 +153,18 @@ class Zomboid:
                 (pod.get('metadata',{}).get('labels',{}).get(WORLD_LABEL)==world or
                  any(v.get('persistentVolumeClaim',{}).get('claimName')==volume for v in pod.get('spec',{}).get('volumes',[])))]
 
+    def controller_conflict(self,room):
+        volume=names(room)['volume'];world=room['spec']['world']['id'];uid=room['metadata']['uid']
+        for kind in ('statefulset','cronjob','job'):
+            for obj in self.kube.listing(kind,room['metadata']['namespace']):
+                template=(obj.get('spec',{}).get('jobTemplate',{}).get('spec',{}) if kind=='cronjob' else obj.get('spec',{})).get('template',{})
+                labels=template.get('metadata',{}).get('labels',{})
+                if obj['metadata'].get('labels',{}).get(UID_LABEL)==uid or labels.get(UID_LABEL)==uid:continue
+                matches=labels.get(WORLD_LABEL)==world or any(v.get('persistentVolumeClaim',{}).get('claimName')==volume for v in template.get('spec',{}).get('volumes',[]))
+                active=bool(obj['spec'].get('replicas')) if kind=='statefulset' else not obj['spec'].get('suspend',False) if kind=='cronjob' else job_state(obj)=='Pending'
+                if matches and active:return True
+        return False
+
     def observe(self, room, releases, identity, gateway_ready):
         namespace = room['metadata']['namespace']
         n = names(room)
@@ -156,14 +175,20 @@ class Zomboid:
         pods = self.kube.listing('pods', namespace, UID_LABEL + '=' + room['metadata']['uid'])
         game_pods = [p for p in pods if any(c['name'] == 'pz-server' for c in p['spec']['containers'])]
         status = room.get('status', {})
-        observed = {'everStarted':status.get('everStarted',False),'worldReady': status.get('worldReady', False), 'version': status.get('version'),
+        pvc=self.kube.get('pvc',n['volume'],namespace)
+        recoverable=releases.get(room['spec']['version'],{}).get('recoveryProtocol')==1
+        replaced=recoverable and (status.get('recoveryRebound') and not status.get('worldVolumeUid') or status.get('worldVolumeUid') and (not pvc or pvc['metadata']['uid']!=status['worldVolumeUid']))
+        observed = {'everStarted':bool(status.get('everStarted') or status.get('recoveryPoint') or room['metadata'].get('annotations',{}).get('lobby.bingo/world-established')),'worldReady': status.get('worldReady', False), 'version': status.get('version'),
                     'activeRelease': status.get('activeRelease'),
                     'backup': status.get('backup', {}), 'running': bool(server and server['spec']['replicas']),
-                    'volumePresent':self.kube.get('pvc',n['volume'],namespace) is not None,'podExists': bool(game_pods), 'runtimePresent':bool(game_pods),'runtimeUid':game_pods[0]['metadata'].get('uid') if len(game_pods)==1 else None,
+                    'volumePresent':pvc is not None,'volumeUid':pvc['metadata'].get('uid') if pvc else None,'recoveryPoint':status.get('recoveryPoint'),'podExists': bool(game_pods), 'runtimePresent':bool(game_pods),'runtimeUid':game_pods[0]['metadata'].get('uid') if len(game_pods)==1 else None,
                     'writerConflict':len(game_pods)>1 or any(p.get('metadata',{}).get('labels',{}).get(UID_LABEL)!=room['metadata']['uid'] for p in self.world_users(room)), 'gatewayReady': gateway_ready,
                     'scheduledBackupSuspended': cron is None or cron['spec'].get('suspend', False),
                     'scheduledBackupActive': bool(cron and cron.get('status', {}).get('active')),
                     'ready': bool(server and server.get('status', {}).get('readyReplicas') == 1)}
+        if recoverable and (status.get('recoveryRebound') or pvc and pvc['metadata'].get('labels',{}).get(UID_LABEL)!=room['metadata']['uid']):
+            observed['writerConflict']=observed['writerConflict'] or self.controller_conflict(room)
+        if replaced:observed.update(worldReady=False,version=None)
         active = self.active_jobs(room)
         observed['activeOperationCount'] = len(active)
         if len(active) == 1:
@@ -182,14 +207,22 @@ class Zomboid:
                 value = receipt(self.kube.logs(job['metadata']['name'], namespace), 'GAAS_RESULT_JSON=')
                 if value.get('requestId') != identity or value.get('action') != action or value.get('worldId') != room['spec']['world']['id']:
                     raise ValueError('Game operation receipt identity mismatch')
+                if recoverable and (value.get('roomUid')!=room['metadata']['uid'] or value.get('generation')!=room['metadata']['generation']):raise ValueError('Recovery receipt is from another resource incarnation')
                 if action in ('RestoreWorld','InitializeWorld'):
                     observed['worldReady'] = value['worldReady']
+                    if action=='InitializeWorld' and value.get('initializedRuntimeUid'):observed['initializedRuntimeUid']=value['initializedRuntimeUid']
+                    point=observed.get('recoveryPoint') or {}
+                    if action=='RestoreWorld' and value.get('restoredFromSnapshot') and value['restoredFromSnapshot']==point.get('data',{}).get('snapshotId'):
+                        # The new volume contains this exact verified snapshot;
+                        # installing binaries cannot require another world backup.
+                        observed['backup']={**(observed.get('backup') or {}),'verified':True,'snapshot':value['restoredFromSnapshot'],'verifiedAt':value['verifiedAt'],'worldId':room['spec']['world']['id'],'requestId':identity,'roomUid':room['metadata']['uid'],'generation':room['metadata']['generation']}
                 elif action == 'InstallRelease':
                     if value.get('version') != room['spec']['version']:
                         raise ValueError('Installed release differs from the requested version')
                     observed.update(version=value['version'], installedReleaseRequest=identity)
                 else:
                     observed['backup'] = value
+                    if value.get('catalogCommitted') is True and value.get('recoveryPoint'):observed['recoveryPoint']=value['recoveryPoint']
         return observed
 
     def perform(self, room, observed, decision, releases):
@@ -207,6 +240,7 @@ class Zomboid:
         if action in ('Start', 'VerifyRelease'):
             if action == 'Start':
                 if self.world_users(room):raise ValueError('A previous world writer has not been excluded')
+                if self.controller_conflict(room):raise ValueError('A previous world controller has not been excluded')
                 if self.active_jobs(room):
                     raise ValueError('An offline operation is still using the world volume')
                 objects = rendered(room, releases[room['spec']['version']], self.chart)
@@ -238,7 +272,8 @@ class Zomboid:
         snapshot=world.get('restoreSnapshot','latest')
         if action=='RestoreWorld' and room['metadata'].get('labels',{}).get('lobby.bingo/instance-id'):
             backup=observed.get('backup',{})
-            snapshot=world.get('restoreSnapshot') or (backup.get('snapshot') if backup.get('verified') and backup.get('worldId')==world['id'] else None)
+            explicit=world.get('restoreSnapshot')
+            snapshot=(explicit if explicit and explicit!='latest' else None) or (observed.get('recoveryPoint') or {}).get('data',{}).get('snapshotId') or (backup.get('snapshot') if backup.get('verified') and backup.get('worldId')==world['id'] else None)
             if not isinstance(snapshot,str) or not re.fullmatch(r'[a-f0-9]{64}',snapshot):raise ValueError('Exact verified recovery snapshot required')
         env = { 'GAAS_ROOM_UID':room['metadata']['uid'],'GAAS_GENERATION':str(room['metadata']['generation']),'GAAS_ACTION': action, 'GAAS_REQUEST_ID': decision.request_id, 'GAAS_WORLD_ID': world['id'],
                 'GAAS_SERVER_NAME': world['serverName'], 'SERVER_NAME':world['serverName'],
@@ -246,6 +281,9 @@ class Zomboid:
                 'GAAS_BINARY_REPOSITORY': release['binaryRepository'], 'GAAS_BINARY_SNAPSHOT': release['binarySnapshot'],
                 'RESTIC_REPOSITORY': world['repository'], 'RESTIC_SNAPSHOT': snapshot,
                 'RESTIC_CACHE_DIR': '/tmp/restic-cache', 'AWS_DEFAULT_REGION': 'auto'}
+        if release.get('recoveryProtocol')==1:
+            env.update(GAAS_RECOVERY_PROTOCOL='1',GAAS_INSTANCE_ID=room['metadata']['labels']['lobby.bingo/instance-id'],GAAS_VERSION=version,GAAS_RECOVERY_RELEASE_JSON=json.dumps(release,sort_keys=True,separators=(',',':')),GAAS_APPLICATION_REQUEST_ID=room['metadata'].get('annotations',{}).get('lobby.bingo/last-request',''),GAAS_RUNTIME_UID=observed.get('runtimeUid') or observed.get('initializedRuntimeUid') or room.get('status',{}).get('lastRuntimeUid',''),GAAS_KEY_ARCHIVE_SNAPSHOT=room.get('status',{}).get('keyArchiveSnapshot',''))
+            if action=='RestoreWorld' and observed.get('recoveryPoint'):env['GAAS_EXPECTED_PROFILE_SHA256']=observed['recoveryPoint']['configuration']['sha256']
         obj = {'apiVersion': 'batch/v1', 'kind': 'Job', 'metadata': {
             'name': job_name, 'namespace': namespace, 'labels': {UID_LABEL: room['metadata']['uid']},
             'ownerReferences': [{'apiVersion': room['apiVersion'], 'kind': 'GameRoom', 'name': room['metadata']['name'],
@@ -267,4 +305,5 @@ class Zomboid:
             container['resources']=copy.deepcopy(release.get('chartValues',{}).get('resources',{'requests':{'cpu':'1','memory':'8Gi'},'limits':{'cpu':'4','memory':'16Gi'}}))
             pod['volumes'].append({'name':'config','configMap':{'name':n['server']+'-config'}})
             container['volumeMounts'].append({'name':'config','mountPath':'/config','readOnly':True})
+            if release.get('recoveryProtocol')==1:container['env'].append({'name':'GAAS_POD_UID','valueFrom':{'fieldRef':{'fieldPath':'metadata.uid'}}})
         self.kube.create(obj)

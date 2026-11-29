@@ -1,5 +1,6 @@
 """GameRoom reconciliation loop. Read-only unless --apply is explicitly set."""
 import argparse
+import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -12,8 +13,11 @@ from gaas.gateway import Gateway
 from gaas.kube import Kube
 from gaas.lifecycle import Decision, FINALIZER, decide, request_id, shared_gateway_required
 from gaas.lobby_secrets import LobbySecrets
-from gaas.runtime import Zomboid, image_valid
+from gaas.runtime import Zomboid, image_valid, names
 from gaas.game_health import collect
+from gaas.purge import Purge, REQUEST as DELETE_REQUEST
+from gaas import checkpoints, bootstrap
+from gaas.volumes import release as release_workload
 
 RESOURCE = 'gamerooms.gaming.bingops.com'
 
@@ -64,6 +68,9 @@ def duplicates(rooms):
                        ('repository', spec['world']['repository'].rstrip('/'))]
         for protocol, ports in [('udp', spec.get('network', {}).get('publicPorts', {})),
                                 ('nodeport', spec.get('network', {}).get('nodePorts', {}))]:
+            deleted=room.get('status',{}).get('deletion',{}) or {}
+            if meta.get('annotations',{}).get(DELETE_REQUEST)==deleted.get('requestId') and deleted.get('roomUid')==meta['uid'] and deleted.get('complete') is True and deleted.get('dependenciesAbsent') is True and deleted.get('volumeAbsent') is True:
+                continue
             for port in ports.values():
                 allocations.append((protocol, spec.get('gatewayRef', 'shared') if protocol == 'udp' else 'cluster', port))
         for key in allocations:
@@ -78,6 +85,8 @@ class Controller:
         self.kube, self.namespace, self.namespaces, self.apply = kube, namespace, set(namespaces), apply
         self.runtime = Zomboid(kube, chart)
         self.leader = Leader(kube, namespace)
+        # Slow storage reads must not let a previous lease holder mutate later.
+        if apply:kube.mutation_guard=self.leader.acquire
 
     def tick(self):
         rooms = self.kube.listing(RESOURCE)  # failures abort; never assume zero consumers
@@ -92,7 +101,7 @@ class Controller:
             return [{'phase': 'Standby'}]
         if self.apply:
             lobby=settings.get('lobby',{})
-            contract={'protocol':2,'healthProtocol':1,'recoveryPointSchema':1,'recoveryPointsPersisted':False,'ready':bool(lobby.get('enabled') and lobby.get('workerProtocol')==2 and image_valid(releases.get(lobby.get('release'))) and releases.get(lobby.get('release'),{}).get('healthProtocol')==1),'release':lobby.get('release'),'dnsZone':'play.lab.bingo','nodeStart':31000,'nodeEnd':31039,'publicStart':20000,'backupLimitsEnforced':False}
+            contract={'protocol':2,'healthProtocol':1,'deletionProtocol':1 if lobby.get('deletionEnabled') else 0,'recoveryPointSchema':1,'recoveryPointsPersisted':bool(lobby.get('recoveryEnabled') and releases.get(lobby.get('release'),{}).get('recoveryProtocol')==1),'ready':bool(lobby.get('enabled') and lobby.get('workerProtocol')==2 and image_valid(releases.get(lobby.get('release'))) and releases.get(lobby.get('release'),{}).get('healthProtocol')==1),'release':lobby.get('release'),'dnsZone':'play.lab.bingo','nodeStart':31000,'nodeEnd':31039,'publicStart':20000,'backupLimitsEnforced':False}
             name='lobby-provisioning-capabilities';data={'contract.json':json.dumps(contract,sort_keys=True)}
             existing=self.kube.get('configmap',name,self.namespace)
             if existing is None:self.kube.create({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':name,'namespace':self.namespace},'data':data})
@@ -104,7 +113,17 @@ class Controller:
                     raise RuntimeError('Controller leadership lost')
                 if meta['uid'] in invalid:
                     raise ValueError('World, backup repository or port allocation is shared by multiple GameRooms')
+                if meta.get('annotations',{}).get(DELETE_REQUEST):
+                    phase=Purge(self.kube,self.runtime,self.namespace,settings.get('lobby',{})).reconcile(room,settings.get('workerImage')) if self.apply else 'Deleting'
+                    decisions.append(Decision(phase,None,'',False))
+                    reports.append({'room':meta['name'],'phase':phase})
+                    continue
                 release = releases.get(spec['version'])
+                ephemeral=spec.get('world',{}).get('workloadPolicy','Retain')=='Ephemeral'
+                if spec['world'].get('bootstrapProtocol')==1:
+                    bootstrap.established(room)
+                    if not settings.get('lobby',{}).get('recoveryEnabled') or not release or release.get('recoveryProtocol')!=1:raise ValueError('Fresh-world authorization requires the durable recovery protocol')
+                if ephemeral and (not settings.get('lobby',{}).get('recoveryEnabled') or not release or release.get('recoveryProtocol')!=1):raise ValueError('Disposable workloads require the committed recovery protocol')
                 active = room.get('status', {}).get('activeRelease')
                 stopping = meta.get('deletionTimestamp') or spec.get('state') == 'Suspended'
                 if not stopping:
@@ -129,17 +148,31 @@ class Controller:
                         'resourceVersion': meta['resourceVersion'], 'finalizers': meta.get('finalizers', []) + [FINALIZER]}})
                     reports.append({'room': meta['name'], 'phase': 'ProtectingWorld'})
                     continue
+                key_archive_snapshot=room.get('status',{}).get('keyArchiveSnapshot')
+                credentials_ready=None
                 if self.apply and (image_valid(release) or stopping and image_valid(active)):
-                    credentials_ready=LobbySecrets(self.kube,self.namespace,settings.get('lobby',{})).ensure(room,release if image_valid(release) else active)
+                    broker=LobbySecrets(self.kube,self.namespace,settings.get('lobby',{}))
+                    credentials_ready=broker.ensure(room,release if image_valid(release) else active)
+                    key_archive_snapshot=getattr(broker,'archive_snapshot',None) or key_archive_snapshot
                     if credentials_ready is False and not stopping:
                         decisions.append(Decision('ProtectingCredentials',None,'',bool(room.get('status',{}).get('gatewayRequired'))))
                         status=dict(room.get('status',{}),phase='ProtectingCredentials',observedGeneration=meta['generation'])
                         self.kube.patch(RESOURCE,meta['name'],meta['namespace'],{'status':status},status=True)
                         reports.append({'room':meta['name'],'phase':'ProtectingCredentials'})
                         continue
-                    if not stopping:self.runtime.ensure(room, release)
+                if self.apply and release and release.get('recoveryProtocol')==1 and settings.get('lobby',{}).get('recoveryEnabled') and not room.get('status',{}).get('recoveryPoint') and not room.get('status',{}).get('worldReady') and not room.get('status',{}).get('worldVolumeUid'):
+                    recovered=checkpoints.load(self.kube,room,release,self.namespace,settings['lobby'],require=bootstrap.require_catalogue(room))
+                    if recovered:
+                        if spec['state']!='Suspended' or recovered['point']['provenance']['requestId']!=meta.get('annotations',{}).get('lobby.bingo/last-request'):raise ValueError('Recovery requires a confirmed shutdown intent and excluded previous writer')
+                        room=copy.deepcopy(room)
+                        room.setdefault('status',{}).update(recoveryPoint=recovered['point'],recoveryRebound=True,lastRuntimeUid=recovered['point']['provenance']['runtimeUid'],worldReady=False,version=None,activeRelease=release,everStarted=True,recoveredCatalogSnapshot=recovered['catalogSnapshot'])
+                if self.apply and not stopping and image_valid(release):self.runtime.ensure(room,release)
                 purpose = 'delete' if meta.get('deletionTimestamp') else 'suspend' if stopping else 'release:' + spec['version']
                 identity = request_id(room, purpose)
+                if room.get('status',{}).get('recoveryRebound') and not room['status'].get('backup'):
+                    point=room['status']['recoveryPoint']
+                    retained=self.kube.get('pvc',names(room)['volume'],self.namespace)
+                    room['status']['backup']={'verified':retained is None,'verifiedAt':point['validation']['checkedAt'],'snapshot':point['data']['snapshotId'],'worldId':spec['world']['id'],'roomUid':meta['uid'],'generation':meta['generation'],'requestId':identity,'recoveryPoint':point,'catalogCommitted':True,'catalogSnapshot':room['status']['recoveredCatalogSnapshot']}
                 endpoint_ready=gateway.ready
                 hostname=spec.get('network',{}).get('hostname')
                 if hostname and endpoint_ready:
@@ -152,11 +185,34 @@ class Controller:
                     pods=[p for p in pods if any(c['name']=='pz-server' for c in p['spec']['containers'])]
                     health=collect(self.kube,room,release,pods[0] if len(pods)==1 else None,observed,gateway.state.get('publicIPv4'),endpoint_ready)
                     observed['ready']=observed.get('ready',False) and all(c['status']=='pass' for c in health['checks'].values())
-                decision = decide(room, observed, releases)
+                decision = bootstrap.before_start(room,observed,decide(room, observed, releases),identity)
+                if decision.phase=='Suspended' and room.get('status',{}).get('recoveryRebound') and stopping and observed.get('volumePresent') and not observed.get('worldReady'):
+                    decision=Decision('Restoring','RestoreWorld',identity,False)
+                workload_release=room.get('status',{}).get('workloadRelease')
+                if self.apply and ephemeral and decision.phase=='Suspended':
+                    if credentials_ready is not True:raise ValueError('Recovery-key archive must be verified before workload release')
+                    backup=observed.get('backup') or {};point=observed.get('recoveryPoint')
+                    if not point or backup.get('catalogCommitted') is not True:raise ValueError('A committed recovery point is required before workload release')
+                    context={'point':point,'catalogSnapshot':backup.get('catalogSnapshot')}
+                    if workload_release and workload_release.get('complete') and (workload_release.get('requestId')!=point['provenance']['requestId'] or workload_release.get('generation')!=meta['generation']):workload_release=None
+                    rebound=room.get('status',{}).get('recoveryRebound') and not observed.get('volumePresent') and not room.get('status',{}).get('worldVolumeUid')
+                    if rebound:
+                        # There is no local volume to delete. The recovered point
+                        # already proved the last confirmed shutdown request.
+                        workload_release={'requestId':point['provenance']['requestId'],'roomUid':meta['uid'],'generation':meta['generation'],'pointId':point['id'],'catalogSnapshot':backup['catalogSnapshot'],'complete':True,'recovered':True}
+                    elif not workload_release:
+                        loaded=checkpoints.load(self.kube,room,release,self.namespace,settings['lobby'])
+                        if loaded['point']!=point or loaded['catalogSnapshot']!=backup.get('catalogSnapshot'):raise ValueError('Published recovery point differs from the shutdown receipt')
+                        context=loaded
+                    if not rebound:
+                        working=copy.deepcopy(room);working.setdefault('status',{}).update(backup=backup,workloadRelease=workload_release)
+                        workload_release=release_workload(self.kube,self.runtime,working,context,self.namespace)
+                    if not workload_release.get('complete'):decision=Decision('ReleasingVolume',None,identity,False)
+                elif ephemeral and decision.phase=='Suspended' and not self.apply:decision=Decision('ReleasingVolume',None,identity,False)
                 if self.apply:
                     if decision.operation:
                         self.runtime.perform(room, observed, decision, releases)
-                    status = dict(room.get('status', {}), health=health,operationRequest=identity,volumePresent=observed.get('volumePresent'),runtimePresent=observed.get('runtimePresent',False),runtimeUid=observed.get('runtimeUid'),observedGeneration=meta['generation'], phase=decision.phase,
+                    status = dict(room.get('status', {}),workloadRelease=workload_release,worldVolumeUid=observed.get('volumeUid') or room.get('status',{}).get('worldVolumeUid'),recoveryPoint=observed.get('recoveryPoint'),keyArchiveSnapshot=key_archive_snapshot,lastRuntimeUid=observed.get('runtimeUid') or observed.get('initializedRuntimeUid') or room.get('status',{}).get('lastRuntimeUid'),health=health,operationRequest=identity,volumePresent=observed.get('volumePresent'),runtimePresent=observed.get('runtimePresent',False),runtimeUid=observed.get('runtimeUid'),observedGeneration=meta['generation'], phase=decision.phase,
                                   message=observed.get('error', '') if decision.phase == 'Blocked' else '',
                                   worldReady=observed.get('worldReady', False), version=observed.get('version'),
                                   backup=observed.get('backup', {}), gatewayRequired=decision.needs_gateway,
@@ -176,10 +232,11 @@ class Controller:
                                 'operation': decision.operation, 'needsGateway': decision.needs_gateway})
             except (ValueError, RuntimeError, KeyError) as error:
                 # Conservative retention on any incomplete room observation.
-                decisions.append(Decision('Blocked', None, '', True))
+                holds=not bool(meta.get('annotations',{}).get(DELETE_REQUEST))
+                decisions.append(Decision('Blocked', None, '', holds))
                 if self.apply:
                     status = dict(room.get('status', {}), phase='Blocked', message=str(error),
-                                  observedGeneration=meta['generation'], gatewayRequired=True)
+                                  observedGeneration=meta['generation'], gatewayRequired=holds)
                     if status != room.get('status', {}):
                         self.kube.patch(RESOURCE, meta['name'], meta['namespace'], {'status': status}, status=True)
                 reports.append({'room': meta['name'], 'phase': 'Blocked', 'reason': str(error)})

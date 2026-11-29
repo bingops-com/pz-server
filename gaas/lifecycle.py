@@ -104,6 +104,8 @@ def decide(room: dict, observed: dict, releases: dict) -> Decision:
 
     if not world_ready:
         if spec.get('world', {}).get('bootstrap', 'Restore') == 'New' and not observed.get('everStarted'):
+            if spec['world'].get('bootstrapProtocol')==1 and (metadata.get('annotations',{}).get('lobby.bingo/bootstrap-room-uid')!=metadata['uid'] or metadata.get('annotations',{}).get('lobby.bingo/world-established')):
+                return result('Blocked',holds=False)
             if observed.get('installedReleaseRequest') != identity:
                 return result('Updating', 'InstallRelease')
             return result('Initializing', 'InitializeWorld')

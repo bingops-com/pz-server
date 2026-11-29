@@ -31,6 +31,7 @@ COPY --chmod=0755 scripts/pz-rcon.py /usr/local/bin/pz-rcon
 COPY --chmod=0755 scripts/gaas-operation.py /usr/local/bin/gaas-operation
 COPY --chmod=0755 scripts/game-readiness.py /usr/local/bin/game-readiness
 COPY --chmod=0755 scripts/lobby-key-backup.py /usr/local/bin/lobby-key-backup
+COPY scripts/lobby_checkpoint.py /usr/local/bin/lobby_checkpoint.py
 
 ENV HOME=/data \
     LANG=en_US.UTF-8 \

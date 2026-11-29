@@ -38,13 +38,28 @@ class LobbySecrets:
         if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',identity):raise ValueError('Invalid instance identity')
         compact=identity.replace('-','');world=room['spec']['world'];repository=self.settings['worldRepositoryBase'].rstrip('/')+'/'+identity+'/world'
         if (room['metadata']['namespace']!=self.namespace or room['metadata']['name']!='i-'+compact or world['id']!='i-'+compact or world['repository']!=repository or world['credentialsSecretRef']!='lobby-world-'+compact or room['spec']['serverCredentialsSecretRef']!='lobby-game-'+compact):raise ValueError('Credential scope does not match the instance')
-        if any(room.get('status',{}).get(key) for key in ('everStarted','worldReady','version')) and any(not self.existing(name,identity) for name in ('lobby-key-'+compact,'lobby-game-'+compact)):
+        annotations=room['metadata'].get('annotations',{})
+        if world.get('bootstrapProtocol')==1 and not annotations.get('lobby.bingo/bootstrap-room-uid') and not annotations.get('lobby.bingo/world-established'):return False
+        missing=any(not self.existing(name,identity) for name in ('lobby-key-'+compact,'lobby-game-'+compact))
+        established=any(room.get('status',{}).get(key) for key in ('everStarted','worldReady','version'))
+        if established and missing and not self.settings.get('recoveryEnabled'):
             raise ValueError('Established instance credentials require recovery, never automatic replacement')
         parent_obj=self.kube.get('secret',self.settings['parentSecretRef'],self.namespace)
         if not parent_obj:raise ValueError('Parent storage credentials unavailable')
         parent={k:base64.b64decode(v).decode() for k,v in parent_obj['data'].items()}
-        key=self.keep('lobby-key-'+compact,{'RESTIC_PASSWORD':secrets.token_urlsafe(32)},identity)
-        game=self.keep('lobby-game-'+compact,{k:secrets.token_urlsafe(24) for k in ('ADMIN_PASSWORD','SERVER_PASSWORD','RCON_PASSWORD')},identity)
+        recovered=None
+        if missing and self.settings.get('recoveryEnabled'):
+            from gaas.recovery_storage import recover_keys
+            provision=room['metadata'].get('annotations',{}).get('lobby.bingo/provision-request','')
+            allow_new=not established and not annotations.get('lobby.bingo/world-established') and world.get('bootstrap')=='New' and world.get('bootstrapProtocol')==1 and annotations.get('lobby.bingo/bootstrap-room-uid')==room['metadata'].get('uid') and bool(re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}',provision))
+            recovered=recover_keys(parent,self.settings['keyRepositoryBase'].rstrip('/')+'/'+identity,repository,identity,allow_new=allow_new)
+            if recovered:
+                for name,section in [('lobby-key-'+compact,'worldKey'),('lobby-game-'+compact,'game')]:
+                    existing=self.existing(name,identity)
+                    if existing and {k:base64.b64decode(v).decode() for k,v in existing['data'].items()}!=recovered[section]:raise ValueError('Existing and recovered instance keys differ')
+        key=self.keep('lobby-key-'+compact,recovered['worldKey'] if recovered else {'RESTIC_PASSWORD':secrets.token_urlsafe(32)},identity)
+        game=self.keep('lobby-game-'+compact,recovered['game'] if recovered else {k:secrets.token_urlsafe(24) for k in ('ADMIN_PASSWORD','SERVER_PASSWORD','RCON_PASSWORD')},identity)
+        if recovered and (key!=recovered['worldKey'] or game!=recovered['game']):raise ValueError('Existing and recovered instance keys differ')
         connection_name='lobby-connection-'+compact
         connection=self.existing(connection_name,identity)
         expected={'SERVER_PASSWORD':base64.b64encode(game['SERVER_PASSWORD'].encode()).decode()}
@@ -69,6 +84,7 @@ class LobbySecrets:
         if state!='Complete':return False
         value=receipt(self.kube.logs(name,self.namespace),'LOBBY_KEYS_JSON=')
         if value.get('instanceId')!=identity or value.get('fingerprint')!=fingerprint or value.get('verified') is not True or not re.fullmatch(r'[0-9a-f]{64}',value.get('snapshot','')):raise ValueError('Recovery-key backup receipt does not match the instance')
+        self.archive_snapshot=value['snapshot']
         return True
 
     def archive_job(self,room,release,name,secret,repository,fingerprint):

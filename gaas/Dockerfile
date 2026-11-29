@@ -15,7 +15,7 @@ FROM debian:bookworm-slim
 ARG KUBECTL_VERSION=v1.36.1
 ARG HELM_VERSION=v3.19.4
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates curl git python3 python3-yaml \
+    && apt-get install --yes --no-install-recommends ca-certificates curl git python3 python3-yaml restic \
     && rm -rf /var/lib/apt/lists/* \
     && curl --fail --silent --show-error --location "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" --output /usr/local/bin/kubectl \
     && curl --fail --silent --show-error --location "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256" --output /tmp/kubectl.sha256 \
@@ -35,6 +35,7 @@ COPY --from=providers /providers /opt/terraform/providers
 COPY --from=providers /fixture /opt/terraform/fixture
 COPY gaas/terraform.rc /opt/terraform/terraform.rc
 COPY gaas /opt/gaas/gaas
+COPY docker/scripts/lobby_checkpoint.py /opt/gaas/docker/scripts/lobby_checkpoint.py
 COPY charts/pz-server /opt/gaas/charts/pz-server
 ENV PYTHONPATH=/opt/gaas
 ENV TF_CLI_CONFIG_FILE=/opt/terraform/terraform.rc

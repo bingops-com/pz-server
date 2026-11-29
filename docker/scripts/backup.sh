@@ -72,13 +72,16 @@ if [[ ! -d "${data_dir}/Zomboid/Saves/Multiplayer" ]]; then
 fi
 
 stage=upload
-restic backup "${data_dir}/Zomboid" --tag project-zomboid --host "${RESTIC_HOST:-project-zomboid}"
+backup_args=(backup "${data_dir}/Zomboid" --tag project-zomboid --host "${RESTIC_HOST:-project-zomboid}")
+if [[ "${LOBBY_PROTECT_BACKUP:-false}" == true ]]; then backup_args+=(--tag lobby-protected); fi
+restic "${backup_args[@]}"
 stage=integrity-check
 restic check --read-data-subset="${CHECK_SUBSET:-5%}"
 stage=retention
 # Kubernetes Job hostnames change every run. Grouping by hostname would retain
 # every snapshot as a separate group and defeat the configured retention.
 restic forget --tag project-zomboid --group-by paths,tags \
+  --keep-tag lobby-protected \
   --keep-daily "${KEEP_DAILY:-7}" \
   --keep-weekly "${KEEP_WEEKLY:-4}" \
   --keep-monthly "${KEEP_MONTHLY:-6}" \

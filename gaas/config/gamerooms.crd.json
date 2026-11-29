@@ -161,6 +161,36 @@
                             "message": "The bootstrap mode is immutable"
                           }
                         ]
+                      },
+                      "workloadPolicy": {
+                        "type": "string",
+                        "enum": [
+                          "Retain",
+                          "Ephemeral"
+                        ],
+                        "default": "Retain",
+                        "description": "Ephemeral removes the work volume only after a verified, independently recoverable checkpoint.",
+                        "x-kubernetes-validations": [
+                          {
+                            "rule": "self == oldSelf",
+                            "message": "workloadPolicy is immutable"
+                          }
+                        ]
+                      },
+                      "bootstrapProtocol": {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ],
+                        "default": 0,
+                        "description": "Protocol 1 requires creation authorization bound to the resource UID and durable world establishment before availability.",
+                        "x-kubernetes-validations": [
+                          {
+                            "rule": "self == oldSelf",
+                            "message": "bootstrapProtocol is immutable"
+                          }
+                        ]
                       }
                     }
                   },

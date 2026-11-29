@@ -1,5 +1,9 @@
 # Gaming as a Service
 
+The new opt-in Lobby deletion/checkpoint/reassembly implementation and its
+activation gates are documented in [independent recovery](independent-recovery.md).
+Existing deployed catalogue entries and retained worlds keep their old policy.
+
 The GameRoom CRD, lease-elected controller and Project Zomboid adapter are
 installed in the production `gaming` namespace. Git/Argo CD own desired rooms;
 the controller owns generated workloads and verified offline operations.

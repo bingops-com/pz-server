@@ -5,11 +5,19 @@ import subprocess
 
 class Kube:
     def __init__(self, context=None):
-        self.prefix = ['kubectl'] + (['--context', context] if context else [])
+        self.prefix = ['kubectl'] + (['--context', context] if context else []) + ['--request-timeout=15s']
+        self.mutation_guard = None
+
+    def guard(self,kind):
+        if kind.lower() not in ('lease','leases') and self.mutation_guard and not self.mutation_guard():
+            raise RuntimeError('Controller leadership lost before mutation')
 
     def call(self, args, value=None):
-        result = subprocess.run(self.prefix + args, input=json.dumps(value) if value is not None else None,
-                                capture_output=True, text=True)
+        try:
+            result = subprocess.run(self.prefix + args, input=json.dumps(value) if value is not None else None,
+                                    capture_output=True, text=True,timeout=30)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError('Kubernetes request exceeded its deadline; diagnostics withheld') from None
         if result.returncode:
             raise RuntimeError(f'Kubernetes {args[0]} failed (exit {result.returncode}); diagnostics withheld')
         return result.stdout
@@ -25,19 +33,35 @@ class Kube:
         return json.loads(self.call(args + ['-o', 'json']))['items']
 
     def create(self, value):
+        self.guard(value['kind'])
         return json.loads(self.call(['create', '-f', '-', '-o', 'json'], value))
 
     def replace(self, value):
+        self.guard(value['kind'])
         return json.loads(self.call(['replace', '-f', '-', '-o', 'json'], value))
 
     def patch(self, kind, name, namespace, value, status=False):
+        self.guard(kind)
         args = ['patch', kind, name, '-n', namespace, '--type=merge', '-p', json.dumps(value)]
         if status:
             args += ['--subresource=status']
         self.call(args)
 
     def delete(self, kind, name, namespace):
+        self.guard(kind)
         self.call(['delete', kind, name, '-n', namespace, '--ignore-not-found', '--wait=false'])
+
+    def delete_uid(self, obj):
+        self.guard(obj['kind'])
+        # UID preconditions reject a same-name replacement atomically at the API.
+        resources={'v1':{'Service':'services','Secret':'secrets','ConfigMap':'configmaps','PersistentVolumeClaim':'persistentvolumeclaims'},
+                   'apps/v1':{'StatefulSet':'statefulsets'},'batch/v1':{'Job':'jobs','CronJob':'cronjobs'}}
+        meta=obj['metadata'];version=obj['apiVersion'];resource=resources.get(version,{}).get(obj['kind'])
+        if not resource or not meta.get('uid') or not meta.get('namespace'):
+            raise ValueError('Bounded namespaced deletion requires an object UID')
+        prefix='/api/v1' if version=='v1' else '/apis/'+version
+        path=prefix+'/namespaces/'+meta['namespace']+'/'+resource+'/'+meta['name']
+        self.call(['delete','--raw',path,'-f','-'],{'apiVersion':'v1','kind':'DeleteOptions','preconditions':{'uid':meta['uid']},'propagationPolicy':'Foreground'})
 
     def logs(self, name, namespace):
         return self.call(['logs', '-n', namespace, 'job/' + name, '--tail=300'])
