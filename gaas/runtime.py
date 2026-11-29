@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 from urllib.parse import urlsplit
@@ -9,6 +10,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from gaas.lobby_secrets import binary_secret
+from gaas.game_health import collect
 from gaas.kube import job_state, receipt
 from gaas.lifecycle import release_valid as image_valid
 
@@ -78,9 +80,13 @@ def rendered(room, release, chart):
         else:
             continue
         template['metadata'].setdefault('labels', {})[UID_LABEL] = room['metadata']['uid']
+        template['metadata']['labels'][WORLD_LABEL] = room['spec']['world']['id']
         pod = template['spec']
         for container in pod.get('containers', []) + pod.get('initContainers', []):
             container['image'] = release['runtimeImage']
+            if container['name']=='pz-server' and release.get('healthProtocol')==1:
+                container.setdefault('env',[]).extend([{'name':'GAAS_WORLD_ID','value':room['spec']['world']['id']},{'name':'GAAS_REQUIRE_WORLD_MARKER','value':'true'},{'name':'STEAM_EXPECTED_BUILD_ID','value':release['steamBuildId']}])
+                container['readinessProbe']={'exec':{'command':['/usr/local/bin/game-readiness']},'periodSeconds':5,'timeoutSeconds':8,'failureThreshold':2}
             if container['name'] == 'install-server':
                 container['env'] = [env for env in container.get('env', []) if env['name'] != 'STEAM_EXPECTED_BUILD_ID']
                 container['env'].append({'name': 'STEAM_EXPECTED_BUILD_ID', 'value': release['steamBuildId']})
@@ -128,6 +134,13 @@ class Zomboid:
                     active.append((job, action))
         return active
 
+    def world_users(self,room):
+        volume=names(room)['volume'];world=room['spec']['world']['id']
+        return [pod for pod in self.kube.listing('pods',room['metadata']['namespace'])
+                if pod.get('status',{}).get('phase') not in ('Succeeded','Failed') and
+                (pod.get('metadata',{}).get('labels',{}).get(WORLD_LABEL)==world or
+                 any(v.get('persistentVolumeClaim',{}).get('claimName')==volume for v in pod.get('spec',{}).get('volumes',[])))]
+
     def observe(self, room, releases, identity, gateway_ready):
         namespace = room['metadata']['namespace']
         n = names(room)
@@ -141,7 +154,8 @@ class Zomboid:
         observed = {'everStarted':status.get('everStarted',False),'worldReady': status.get('worldReady', False), 'version': status.get('version'),
                     'activeRelease': status.get('activeRelease'),
                     'backup': status.get('backup', {}), 'running': bool(server and server['spec']['replicas']),
-                    'podExists': bool(game_pods), 'gatewayReady': gateway_ready,
+                    'volumePresent':self.kube.get('pvc',n['volume'],namespace) is not None,'podExists': bool(game_pods), 'runtimePresent':bool(game_pods),'runtimeUid':game_pods[0]['metadata'].get('uid') if len(game_pods)==1 else None,
+                    'writerConflict':len(game_pods)>1 or any(p.get('metadata',{}).get('labels',{}).get(UID_LABEL)!=room['metadata']['uid'] for p in self.world_users(room)), 'gatewayReady': gateway_ready,
                     'scheduledBackupSuspended': cron is None or cron['spec'].get('suspend', False),
                     'scheduledBackupActive': bool(cron and cron.get('status', {}).get('active')),
                     'ready': bool(server and server.get('status', {}).get('readyReplicas') == 1)}
@@ -187,6 +201,7 @@ class Zomboid:
             return
         if action in ('Start', 'VerifyRelease'):
             if action == 'Start':
+                if self.world_users(room):raise ValueError('A previous world writer has not been excluded')
                 if self.active_jobs(room):
                     raise ValueError('An offline operation is still using the world volume')
                 objects = rendered(room, releases[room['spec']['version']], self.chart)
@@ -215,17 +230,22 @@ class Zomboid:
         if not image_valid(release):
             raise ValueError('Runtime release for this operation is unavailable')
         world = room['spec']['world']
-        env = { 'GAAS_ACTION': action, 'GAAS_REQUEST_ID': decision.request_id, 'GAAS_WORLD_ID': world['id'],
+        snapshot=world.get('restoreSnapshot','latest')
+        if action=='RestoreWorld' and room['metadata'].get('labels',{}).get('lobby.bingo/instance-id'):
+            backup=observed.get('backup',{})
+            snapshot=world.get('restoreSnapshot') or (backup.get('snapshot') if backup.get('verified') and backup.get('worldId')==world['id'] else None)
+            if not isinstance(snapshot,str) or not re.fullmatch(r'[a-f0-9]{64}',snapshot):raise ValueError('Exact verified recovery snapshot required')
+        env = { 'GAAS_ROOM_UID':room['metadata']['uid'],'GAAS_GENERATION':str(room['metadata']['generation']),'GAAS_ACTION': action, 'GAAS_REQUEST_ID': decision.request_id, 'GAAS_WORLD_ID': world['id'],
                 'GAAS_SERVER_NAME': world['serverName'], 'SERVER_NAME':world['serverName'],
                 'GAAS_VERSION': room['spec']['version'], 'GAAS_STEAM_BUILD_ID': release['steamBuildId'],
                 'GAAS_BINARY_REPOSITORY': release['binaryRepository'], 'GAAS_BINARY_SNAPSHOT': release['binarySnapshot'],
-                'RESTIC_REPOSITORY': world['repository'], 'RESTIC_SNAPSHOT': world.get('restoreSnapshot', 'latest'),
+                'RESTIC_REPOSITORY': world['repository'], 'RESTIC_SNAPSHOT': snapshot,
                 'RESTIC_CACHE_DIR': '/tmp/restic-cache', 'AWS_DEFAULT_REGION': 'auto'}
         obj = {'apiVersion': 'batch/v1', 'kind': 'Job', 'metadata': {
             'name': job_name, 'namespace': namespace, 'labels': {UID_LABEL: room['metadata']['uid']},
             'ownerReferences': [{'apiVersion': room['apiVersion'], 'kind': 'GameRoom', 'name': room['metadata']['name'],
                                  'uid': room['metadata']['uid'], 'controller': True, 'blockOwnerDeletion': True}]},
-            'spec': {'backoffLimit': 0, 'activeDeadlineSeconds': 3600, 'template': {'spec': {
+            'spec': {'backoffLimit': 0, 'activeDeadlineSeconds': 3600, 'template': {'metadata':{'labels':{UID_LABEL:room['metadata']['uid'],WORLD_LABEL:world['id']}},'spec': {
                 'restartPolicy': 'Never', 'automountServiceAccountToken': False,
                 'securityContext': {'runAsNonRoot': True, 'runAsUser': 1000, 'runAsGroup': 1000,
                                     'fsGroup': 1000, 'seccompProfile': {'type': 'RuntimeDefault'}},

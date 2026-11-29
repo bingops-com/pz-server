@@ -298,3 +298,36 @@ PV reclamation before writing success. It needs the established labprod context,
 Helm/PyYAML and existing release/bucket inputs from the owning runbook. Its PVC
 request is not a physical quota; it checks filesystem headroom before copying.
 The synthetic test world and its test keys are disposable generated state.
+
+### M0 health and lifecycle evidence (source preparation)
+
+The matching Lobby repository owns `contracts/recovery-point.v1.schema.json`,
+`contracts/game-health.v1.schema.json` and `docs/m0-implementation.md`. The new
+immutable release entry must advertise `healthProtocol: 1` and include
+`game-readiness`. Never mutate an existing release entry. The capability gate
+requires this protocol and reports `recoveryPointsPersisted: false`: durable
+manifest publication/volume release are not implemented by this source change.
+
+For that release, the local readiness probe verifies world binding, installed
+Steam build and a read-only RCON response. The operator independently probes the
+identified Pod's private RCON and both public UDP endpoints, records timestamped
+engine/world/release/route evidence bound to current room UID/generation/world,
+pod UID and Steam build, and withholds Running confirmation when they fail.
+Responses and credentials never enter status/logs; no simulation metrics are
+inferred. The public query originates in the controller and does not prove a
+real client can join from another Internet connection.
+
+Normal game startup refuses an absent/foreign world marker. New Lobby restore
+operations require an explicit complete snapshot or a verified world-bound receipt,
+not `latest`. Shutdown receipts include room UID, generation and verification
+time; restorations verify written data. Offline Job Pods carry both room/world
+labels. A previous live/Unknown world Pod or old-volume user blocks Start, even
+after a room recreation. Node partition fencing after forced deletion remains a
+separate required proof; no automatic cross-node failover or PVC cleanup is added.
+
+Build using the actual `docker` context: all executable COPY sources are relative
+to that directory, including `scripts/lobby-key-backup.py` and
+`scripts/game-readiness.py`. Offline packaging tests check these paths. Promote
+runtime and controller together before enabling controls. No infrastructure or
+retention change is applied by this branch. Existing non-Lobby releases retain
+their old contract until an explicit immutable-version promotion.

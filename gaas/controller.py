@@ -13,6 +13,7 @@ from gaas.kube import Kube
 from gaas.lifecycle import Decision, FINALIZER, decide, request_id, shared_gateway_required
 from gaas.lobby_secrets import LobbySecrets
 from gaas.runtime import Zomboid, image_valid
+from gaas.game_health import collect
 
 RESOURCE = 'gamerooms.gaming.bingops.com'
 
@@ -91,7 +92,7 @@ class Controller:
             return [{'phase': 'Standby'}]
         if self.apply:
             lobby=settings.get('lobby',{})
-            contract={'protocol':2,'ready':bool(lobby.get('enabled') and lobby.get('workerProtocol')==2 and image_valid(releases.get(lobby.get('release')))),'release':lobby.get('release'),'dnsZone':'play.lab.bingo','nodeStart':31000,'nodeEnd':31039,'publicStart':20000,'backupLimitsEnforced':False}
+            contract={'protocol':2,'healthProtocol':1,'recoveryPointSchema':1,'recoveryPointsPersisted':False,'ready':bool(lobby.get('enabled') and lobby.get('workerProtocol')==2 and image_valid(releases.get(lobby.get('release'))) and releases.get(lobby.get('release'),{}).get('healthProtocol')==1),'release':lobby.get('release'),'dnsZone':'play.lab.bingo','nodeStart':31000,'nodeEnd':31039,'publicStart':20000,'backupLimitsEnforced':False}
             name='lobby-provisioning-capabilities';data={'contract.json':json.dumps(contract,sort_keys=True)}
             existing=self.kube.get('configmap',name,self.namespace)
             if existing is None:self.kube.create({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':name,'namespace':self.namespace},'data':data})
@@ -145,11 +146,17 @@ class Controller:
                     try:endpoint_ready=gateway.state.get('publicIPv4') in {value[4][0] for value in socket.getaddrinfo(hostname,None,socket.AF_INET)}
                     except OSError:endpoint_ready=False
                 observed = self.runtime.observe(room, releases, identity, endpoint_ready)
+                health=None
+                if release and release.get('healthProtocol')==1:
+                    pods=self.kube.listing('pods',meta['namespace'],'gaming.bingops.com/room-uid='+meta['uid'])
+                    pods=[p for p in pods if any(c['name']=='pz-server' for c in p['spec']['containers'])]
+                    health=collect(self.kube,room,release,pods[0] if len(pods)==1 else None,observed,gateway.state.get('publicIPv4'),endpoint_ready)
+                    observed['ready']=observed.get('ready',False) and all(c['status']=='pass' for c in health['checks'].values())
                 decision = decide(room, observed, releases)
                 if self.apply:
                     if decision.operation:
                         self.runtime.perform(room, observed, decision, releases)
-                    status = dict(room.get('status', {}), observedGeneration=meta['generation'], phase=decision.phase,
+                    status = dict(room.get('status', {}), health=health,operationRequest=identity,volumePresent=observed.get('volumePresent'),runtimePresent=observed.get('runtimePresent',False),runtimeUid=observed.get('runtimeUid'),observedGeneration=meta['generation'], phase=decision.phase,
                                   message=observed.get('error', '') if decision.phase == 'Blocked' else '',
                                   worldReady=observed.get('worldReady', False), version=observed.get('version'),
                                   backup=observed.get('backup', {}), gatewayRequired=decision.needs_gateway,

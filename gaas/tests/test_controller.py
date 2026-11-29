@@ -26,7 +26,7 @@ def room(name='one', offset=0):
 
 
 def kind(value):
-    return {'configmap': 'configmap', RESOURCE: 'gameroom', 'statefulset': 'statefulset',
+    return {'pod':'pods','jobs':'job','cronjobs':'cronjob','configmap': 'configmap', RESOURCE: 'gameroom', 'statefulset': 'statefulset',
             'persistentvolumeclaim': 'persistentvolumeclaim', 'pvc': 'persistentvolumeclaim'}.get(value.lower(), value.lower())
 
 

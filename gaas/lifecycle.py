@@ -56,6 +56,8 @@ def decide(room: dict, observed: dict, releases: dict) -> Decision:
     def result(phase, operation=None, holds=True):
         return Decision(phase, operation, identity, holds)
 
+    if observed.get('writerConflict'):
+        return result('Blocked',holds=True)
     if observed.get('activeOperationCount', 0) > 1:
         return result('Blocked')
     if observed.get('activeOperation'):
@@ -85,6 +87,9 @@ def decide(room: dict, observed: dict, releases: dict) -> Decision:
 
     # A recreated GameRoom can find an existing world without its previous
     # status.version. Treat that world as valuable data before any install.
+    if room['metadata'].get('labels',{}).get('lobby.bingo/instance-id'):
+        backed_up=backed_up and bool(re.fullmatch(r'[a-f0-9]{64}',receipt.get('snapshot',''))) and receipt.get('worldId')==spec.get('world',{}).get('id') and receipt.get('roomUid')==metadata['uid'] and receipt.get('generation')==metadata['generation']
+
     if stopping or (changing and world_ready):
         if observed.get("scheduledBackupActive"):
             return result("WaitingForBackup")

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """One idempotent, isolated game operation. Never logs credentials/game data."""
+from datetime import datetime,timezone
 import json
 import os
 from pathlib import Path
@@ -122,6 +123,8 @@ def operate(action, identity, world_id):
     DATA.mkdir(exist_ok=True)
     Path(os.environ.get('RESTIC_CACHE_DIR', '/tmp/restic-cache')).mkdir(parents=True, exist_ok=True)
     result = {'requestId': identity, 'action': action, 'worldId': world_id}
+    if os.environ.get('GAAS_ROOM_UID'):
+        result.update(roomUid=os.environ['GAAS_ROOM_UID'],generation=int(os.environ['GAAS_GENERATION']))
     if action == 'InitializeWorld':
         destination=DATA/'Zomboid'
         marker=destination/'.gaas-world.json'
@@ -158,7 +161,7 @@ def operate(action, identity, world_id):
                 raise ValueError('Refusing to overwrite an unrecognized existing world')
             with tempfile.TemporaryDirectory(prefix='.gaas-world-', dir=DATA) as staging:
                 run(['restic', 'restore', os.environ.get('RESTIC_SNAPSHOT', 'latest'),
-                     '--target', staging, '--include', '/data/Zomboid', '--quiet'])
+                     '--target', staging, '--include', '/data/Zomboid', '--verify', '--quiet'])
                 candidate = Path(staging) / 'data/Zomboid'
                 check_world(candidate)
                 atomic_json(candidate / '.gaas-world.json', expected)
@@ -211,11 +214,12 @@ def operate(action, identity, world_id):
         if len(snapshots) != 1:
             raise ValueError('Backup snapshot is ambiguous')
         snapshot = snapshots[0]['id']
+        if not re.fullmatch(r'[a-f0-9]{64}',snapshot):raise ValueError('Full snapshot identity required')
         with tempfile.TemporaryDirectory(prefix='.gaas-verify-', dir=DATA) as staging:
             run(['restic', 'restore', snapshot, '--target', staging,
-                 '--include', '/data/Zomboid', '--quiet'])
+                 '--include', '/data/Zomboid', '--verify', '--quiet'])
             check_world(Path(staging) / 'data/Zomboid')
-        result.update(snapshot=snapshot, verified=True)
+        result.update(snapshot=snapshot, verified=True,verifiedAt=datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'))
         atomic_json(DATA / '.gaas-backup.json', result)
     else:
         raise ValueError('Unknown game operation')

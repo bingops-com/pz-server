@@ -14,6 +14,18 @@ data_dir="${PZ_DATA_DIR:-/data}"
 cache_dir="${data_dir}/Zomboid"
 config_dir="${cache_dir}/Server"
 
+if [[ ${GAAS_REQUIRE_WORLD_MARKER:-false} == true ]]; then
+  python3 - "${cache_dir}/.gaas-world.json" "${GAAS_WORLD_ID:?world identity required}" "${SERVER_NAME}" <<'PYWORLD'
+import json,sys
+from pathlib import Path
+try:
+    marker=json.loads(Path(sys.argv[1]).read_text())
+    assert isinstance(marker,dict) and marker.get('worldId')==sys.argv[2] and marker.get('serverName')==sys.argv[3]
+except (OSError,ValueError,AssertionError):
+    raise SystemExit('Validated world binding missing; refusing an empty-world fallback')
+PYWORLD
+fi
+
 while [[ -e ${data_dir}/.backup-lock ]]; do
   lock_age=$(( $(date +%s) - $(stat -c %Y ${data_dir}/.backup-lock) ))
   if (( lock_age > ${BACKUP_LOCK_MAX_AGE:-21600} )); then
