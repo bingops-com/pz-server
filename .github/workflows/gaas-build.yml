@@ -47,7 +47,12 @@ jobs:
           OPERATOR_IMAGE: ghcr.io/bingops-com/pz-server:operator-${{ github.sha }}
         run: |
           docker run --rm --platform linux/amd64 --entrypoint /bin/sh "$OPERATOR_IMAGE" -ec 'python3 --version; kubectl version --client=true; helm version --short; terraform version -json'
-          docker run --rm --platform linux/amd64 --entrypoint /bin/sh "$RUNTIME_IMAGE" -ec 'python3 --version; restic version; test -x /usr/local/bin/gaas-operation'
+          docker run --rm --platform linux/amd64 --entrypoint /bin/sh "$RUNTIME_IMAGE" -ec 'python3 --version; restic version; test -x /usr/local/bin/gaas-operation; test -x /usr/local/bin/game-readiness; test -x /usr/local/bin/lobby-key-backup'
+      - name: Verify Lobby game health and lifecycle contracts without external networking
+        env:
+          OPERATOR_IMAGE: ghcr.io/bingops-com/pz-server:operator-${{ github.sha }}
+        run: |
+          docker run --rm --network none --platform linux/amd64 --entrypoint /bin/sh "$OPERATOR_IMAGE" -ec 'python3 -m unittest gaas.tests.test_game_health'
       - name: Verify locked providers initialize without network or credentials
         env:
           OPERATOR_IMAGE: ghcr.io/bingops-com/pz-server:operator-${{ github.sha }}
