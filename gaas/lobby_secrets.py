@@ -45,6 +45,11 @@ class LobbySecrets:
         parent={k:base64.b64decode(v).decode() for k,v in parent_obj['data'].items()}
         key=self.keep('lobby-key-'+compact,{'RESTIC_PASSWORD':secrets.token_urlsafe(32)},identity)
         game=self.keep('lobby-game-'+compact,{k:secrets.token_urlsafe(24) for k in ('ADMIN_PASSWORD','SERVER_PASSWORD','RCON_PASSWORD')},identity)
+        connection_name='lobby-connection-'+compact
+        connection=self.existing(connection_name,identity)
+        expected={'SERVER_PASSWORD':base64.b64encode(game['SERVER_PASSWORD'].encode()).decode()}
+        if connection is None or connection.get('data')!=expected:
+            self.write(connection_name,{'SERVER_PASSWORD':game['SERVER_PASSWORD']},identity,connection)
         self.lease(world['credentialsSecretRef'],parent,repository,key['RESTIC_PASSWORD'],identity,write=True)
         self.lease(binary_secret(release),parent,release['binaryRepository'],parent['RESTIC_PASSWORD'],'release-'+binary_secret(release),write=False)
         if not self.settings.get('keyRepositoryBase'):raise ValueError('Recovery-key archive repository is required')

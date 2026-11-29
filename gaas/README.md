@@ -336,3 +336,8 @@ The `gaas-build` workflow checks all three runtime entrypoints and runs the M0
 health/lifecycle tests in the published operator image with external networking
 disabled before its provider-mirror smoke check. It publishes SHA-tagged artifacts
 only; promotion into the infrastructure catalogue is a separate reviewed change.
+
+The application reader is restricted to `lobby-connection-<UUID without dashes>`,
+a one-field SERVER_PASSWORD projection regenerated from the permanent game key.
+It cannot read the RCON/admin credential Secret, provider leases or recovery keys.
+The projection is derived state; restoring the game key reconstructs it.

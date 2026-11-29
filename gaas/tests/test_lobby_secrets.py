@@ -41,3 +41,10 @@ class LobbyCredentialTests(unittest.TestCase):
  def test_another_world_repository_is_never_authorized(self):
   k,room,release,broker=self.fixture();room['spec']['world']['repository']=REPO
   with self.assertRaises(ValueError):broker.ensure(room,release)
+
+ def test_connection_projection_contains_only_the_join_password_and_tracks_rotation(self):
+  k,room,release,broker=self.fixture();broker.ensure(room,release);compact=room['metadata']['labels']['lobby.bingo/instance-id'].replace('-','')
+  view=k.objects[('gaming','lobby-connection-'+compact)];game=k.objects[('gaming','lobby-game-'+compact)]
+  self.assertEqual(view['data'],{'SERVER_PASSWORD':game['data']['SERVER_PASSWORD']})
+  game['data']['SERVER_PASSWORD']=base64.b64encode(b'ROTATED_TEST_ONLY').decode();broker.ensure(room,release)
+  self.assertEqual(k.objects[('gaming','lobby-connection-'+compact)]['data'],{'SERVER_PASSWORD':game['data']['SERVER_PASSWORD']})
