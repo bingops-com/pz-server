@@ -356,3 +356,12 @@ Kubernetes' 52-character limit. The runtime bounds only the CronJob name with a
 stable hash suffix and uses that same identity for observation, suspension and
 resumption. Existing short names and all StatefulSet/Service/PVC names remain
 unchanged; partially provisioned instances resume without replacing world data.
+
+
+Game health probes the game port with Steam A2S and the direct port with a
+bounded RakNet offline ping. It checks the echoed random nonce, Pong identifier
+and protocol magic; it opens no game session and returns no server payload.
+Both public paths must pass. Querying the direct port as A2S incorrectly reports
+an outage even when both forwards work. References: the developer’s
+[41.77 networking announcement](https://store.steampowered.com/news/posts/?appids=108600&enddate=1665690054&feed=steam_community_announcements)
+and [RakNet offline ping implementation](https://github.com/facebookarchive/RakNet/blob/master/Source/RakPeer.cpp#L4496-L4530).

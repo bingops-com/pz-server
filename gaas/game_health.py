@@ -3,6 +3,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
 import ipaddress
+import secrets
 import socket
 import struct
 import time
@@ -61,7 +62,20 @@ def query(host,port,timeout=.75):
     raise ValueError('Game query challenge incomplete')
 
 
-def collect(kube,room,release,pod,observed,public_ip,endpoint_ready,*,rcon_probe=rcon,query_probe=query):
+def direct_query(host,port,timeout=.75):
+    # RakNet's offline ping is read-only and does not open a game connection.
+    magic=bytes.fromhex('00ffff00fefefefefdfdfdfd12345678')
+    nonce=secrets.token_bytes(8)
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout);sock.connect((host,port))
+        sock.send(b'\x01'+nonce+magic+b'\0'*7+b'\x01')
+        value=sock.recv(512)
+        if len(value)<33 or value[0]!=0x1c or value[1:9]!=nonce or value[17:33]!=magic:
+            raise ValueError('Invalid direct game protocol response')
+        return True
+
+
+def collect(kube,room,release,pod,observed,public_ip,endpoint_ready,*,rcon_probe=rcon,query_probe=query,direct_probe=direct_query):
     scope={'roomUid':room['metadata']['uid'],'generation':room['metadata']['generation'],
            'worldId':room['spec']['world']['id'],'runtimeUid':(pod or {}).get('metadata',{}).get('uid',''),'version':room['spec']['version'],
            'steamBuild':release.get('steamBuildId')}
@@ -85,7 +99,7 @@ def collect(kube,room,release,pod,observed,public_ip,endpoint_ready,*,rcon_probe
         if not endpoint_ready:return None
         try:
             target=str(ipaddress.IPv4Address(public_ip));ports=room['spec']['network']['publicPorts']
-            return all(query_probe(target,ports[key]) is True for key in ('game','direct'))
+            return query_probe(target,ports['game']) is True and direct_probe(target,ports['direct']) is True
         except (OSError,ValueError,KeyError,TypeError):return False
     with ThreadPoolExecutor(max_workers=2) as pool:
         engine_future=pool.submit(engine);route_future=pool.submit(route)

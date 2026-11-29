@@ -1,6 +1,6 @@
 import base64,json,socket,struct,threading,unittest
 from unittest.mock import Mock,patch
-from gaas.game_health import collect,rcon,query
+from gaas.game_health import collect,rcon,query,direct_query
 from gaas.runtime import Zomboid,rendered,WORLD_LABEL,UID_LABEL,names
 from gaas.lifecycle import decide
 from gaas.tests.test_lifecycle import room as lifecycle_room,ready,RELEASES
@@ -24,8 +24,10 @@ class HealthTests(unittest.TestCase):
         value=room();release=dict(RELEASE,healthProtocol=1)
         pod={'metadata':{'uid':'runtime-uid'},'spec':{'containers':[{'name':'pz-server','image':release['runtimeImage']}]},'status':{'podIP':'10.42.0.8'}}
         kube=Mock();kube.get.return_value={'data':{'RCON_PASSWORD':base64.b64encode(b'TEST_ONLY_PASSWORD').decode()}}
-        evidence=collect(kube,value,release,pod,{'ready':True,'worldReady':True,'version':value['spec']['version']},'192.0.2.1',True,rcon_probe=lambda *a:True,query_probe=lambda *a:True)
+        routes=[]
+        evidence=collect(kube,value,release,pod,{'ready':True,'worldReady':True,'version':value['spec']['version']},'192.0.2.1',True,rcon_probe=lambda *a:True,query_probe=lambda host,port:routes.append(('steam',port)) or True,direct_probe=lambda host,port:routes.append(('raknet',port)) or True)
         self.assertTrue(all(c['status']=='pass' for c in evidence['checks'].values()))
+        self.assertEqual(routes,[('steam',value['spec']['network']['publicPorts']['game']),('raknet',value['spec']['network']['publicPorts']['direct'])])
         self.assertEqual(evidence['scope']['roomUid'],value['metadata']['uid'])
         self.assertNotIn('TEST_ONLY_PASSWORD',json.dumps(evidence));self.assertNotIn('players',json.dumps(evidence))
         bad=collect(kube,value,release,pod,{'ready':True,'worldReady':True,'version':'old'},'192.0.2.1',True,rcon_probe=lambda *a:False,query_probe=lambda *a:False)
@@ -62,6 +64,23 @@ class HealthTests(unittest.TestCase):
         sock=Mock();sock.__enter__=Mock(return_value=sock);sock.__exit__=Mock(return_value=False);sock.recv.side_effect=[b'\xff'*4+b'A'+b'abcd',payload]
         with patch('gaas.game_health.socket.socket',return_value=sock):self.assertIs(query('192.0.2.1',20000),True)
         self.assertEqual(sock.send.call_count,2);self.assertTrue(sock.send.call_args.args[0].endswith(b'abcd'))
+    def test_direct_query_validates_real_udp_nonce_magic_and_response_type(self):
+        magic=bytes.fromhex('00ffff00fefefefefdfdfdfd12345678')
+        for bad in (None,'nonce','magic','type'):
+            with self.subTest(bad=bad):
+                listener=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);listener.bind(('127.0.0.1',0));listener.settimeout(3);port=listener.getsockname()[1]
+                def serve():
+                    with listener:
+                        request,peer=listener.recvfrom(512)
+                        self.assertEqual(len(request),33);self.assertEqual(request[9:25],magic)
+                        reply=(b'\x06' if bad=='type' else b'\x1c')+(b'\0'*8 if bad=='nonce' else request[1:9])+b'\0'*8+(b'\0'*16 if bad=='magic' else magic)
+                        listener.sendto(reply,peer)
+                thread=threading.Thread(target=serve);thread.start()
+                try:
+                    if bad:
+                        with self.assertRaises(ValueError):direct_query('127.0.0.1',port)
+                    else:self.assertIs(direct_query('127.0.0.1',port),True)
+                finally:thread.join(timeout=4)
 
 class RecoveryBindingTests(unittest.TestCase):
     def test_modern_shutdown_receipt_cannot_be_rebound_to_a_new_world_or_generation(self):
