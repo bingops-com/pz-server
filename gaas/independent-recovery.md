@@ -4,6 +4,14 @@ Implementation prepared 2026-11-29. This document describes the new opt-in
 protocol, not an assertion that it is deployed or accepted against live worlds.
 Production ownership and secret recovery remain in the LabOps GaaS runbook.
 
+The first staged operator image exposed an in-cluster authentication regression:
+adding `--request-timeout` makes kubectl treat its configuration as overridden
+and skip service-account fallback. The prior operator was restored while this
+was fixed. Calls retain a subprocess deadline without that cluster override.
+CI now mounts a fresh synthetic service-account tmpfs and exercises the packaged
+kubectl against a local TLS API, with external networking disabled. This caught
+a boundary that pure controller fixtures and Pod Ready cannot validate.
+
 ## Compatibility and activation
 
 Keep every existing catalogue key/image descriptor immutable. Publish a new

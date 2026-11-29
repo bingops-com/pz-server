@@ -336,9 +336,10 @@ runtime and controller together before enabling controls. No infrastructure or
 retention change is applied by this branch. Existing non-Lobby releases retain
 their old contract until an explicit immutable-version promotion.
 
-The `gaas-build` workflow checks all three runtime entrypoints and runs the M0
-health/lifecycle tests in the published operator image with external networking
-disabled before its provider-mirror smoke check. It publishes SHA-tagged artifacts
+The `gaas-build` workflow checks runtime entrypoints, the full operator suite,
+synthetic in-cluster authentication against a local TLS API, and the real
+Restic checkpoint roundtrip using published images without external networking
+before its provider-mirror smoke check. It publishes SHA-tagged artifacts
 only; promotion into the infrastructure catalogue is a separate reviewed change.
 
 The application reader is restricted to `lobby-connection-<UUID without dashes>`,
