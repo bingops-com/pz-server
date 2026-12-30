@@ -11,7 +11,12 @@ contain `ADMIN_PASSWORD`, `SERVER_PASSWORD`, and `RCON_PASSWORD`.
 
 When backups are enabled, `backup.secret.existingSecret` must contain
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `RESTIC_PASSWORD`. In LabOps,
-both Secrets are materialized by the Bitwarden Secrets Manager operator.
+static Secrets are materialized by the Bitwarden Secrets Manager operator. Lobby
+world credentials additionally contain `AWS_SESSION_TOKEN`, rotated by the Lobby
+broker. Backup and restore Jobs pass this optional key to Restic; omitting it
+causes scoped R2 credentials to fail with access denied. Static credentials remain
+compatible when this key is absent. Never substitute parent storage credentials
+for a world lease.
 
 ## Persistent data
 

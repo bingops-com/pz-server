@@ -154,6 +154,15 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.kube.get(RESOURCE, 'one', 'test-games')['status']['phase'], 'Running')
         self.assertIsNotNone(self.kube.get('pvc', names(one)['volume'], 'test-games'))
 
+    def test_scheduled_backup_preserves_scoped_storage_session_token(self):
+        cron = next(obj for obj in rendered(room(), RELEASE, CHART) if obj['kind'] == 'CronJob')
+        container = cron['spec']['jobTemplate']['spec']['template']['spec']['containers'][0]
+        env = {item['name']: item for item in container['env']}
+        self.assertEqual(env['AWS_SESSION_TOKEN']['valueFrom']['secretKeyRef'], {
+            'name': 'test-backup-credentials', 'key': 'AWS_SESSION_TOKEN', 'optional': True})
+        self.assertEqual(env['AWS_ACCESS_KEY_ID']['valueFrom']['secretKeyRef']['name'],
+                         env['AWS_SESSION_TOKEN']['valueFrom']['secretKeyRef']['name'])
+
     def test_world_volume_has_no_garbage_collection_owner(self):
         objects = rendered(room(), RELEASE, CHART)
         pvc = next(obj for obj in objects if obj['kind'] == 'PersistentVolumeClaim')

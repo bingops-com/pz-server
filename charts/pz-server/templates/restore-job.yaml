@@ -42,6 +42,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.backup.secret.existingSecret }}
                   key: {{ .Values.backup.secret.secretAccessKeyKey }}
+            - name: AWS_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.backup.secret.existingSecret }}
+                  key: {{ .Values.backup.secret.sessionTokenKey }}
+                  optional: true
             - name: RESTIC_PASSWORD
               valueFrom:
                 secretKeyRef:

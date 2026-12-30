@@ -526,6 +526,7 @@ backup:
     existingSecret: pz-r2-credentials
     accessKeyIdKey: AWS_ACCESS_KEY_ID
     secretAccessKeyKey: AWS_SECRET_ACCESS_KEY
+    sessionTokenKey: AWS_SESSION_TOKEN
     repositoryPasswordKey: RESTIC_PASSWORD
   retention:
     daily: 7
